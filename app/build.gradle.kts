@@ -11,7 +11,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.openwear"
+        applicationId = "com.nandakumar.openwear"
         minSdk = 26
         targetSdk = 34
         versionCode = 1
