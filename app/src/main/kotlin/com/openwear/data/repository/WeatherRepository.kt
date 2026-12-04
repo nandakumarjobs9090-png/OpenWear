@@ -21,7 +21,12 @@ data class WeatherData(
     val condition: String,
     val conditionEmoji: String,
     val isDay: Boolean,
-    val feelsLike: Float           // derived from wind chill
+    val feelsLike: Float,          // derived from wind chill
+    val tempMaxToday: Float = temperatureCelsius,
+    val tempMinToday: Float = temperatureCelsius,
+    val weatherCodeTomorrow: Int = weatherCode,
+    val tempMaxTomorrow: Float = temperatureCelsius,
+    val tempMinTomorrow: Float = temperatureCelsius
 )
 
 @Singleton
@@ -72,7 +77,8 @@ class WeatherRepository @Inject constructor(
                     "latitude=$lat&longitude=$lon" +
                     "&current_weather=true" +
                     "&hourly=apparent_temperature" +
-                    "&forecast_days=1"
+                    "&daily=weathercode,temperature_2m_max,temperature_2m_min" +
+                    "&forecast_days=2&timezone=auto"
             val json = URL(url).readText()
             val root = JSONObject(json)
             val current = root.getJSONObject("current_weather")
@@ -89,6 +95,17 @@ class WeatherRepository @Inject constructor(
                     .getDouble(0).toFloat()
             } catch (e: Exception) { tempC }
 
+            val daily = root.optJSONObject("daily")
+            val dailyCodes = daily?.optJSONArray("weathercode")
+            val dailyMax = daily?.optJSONArray("temperature_2m_max")
+            val dailyMin = daily?.optJSONArray("temperature_2m_min")
+
+            val maxToday = dailyMax?.optDouble(0, tempC.toDouble())?.toFloat() ?: tempC
+            val minToday = dailyMin?.optDouble(0, tempC.toDouble())?.toFloat() ?: tempC
+            val codeTomorrow = dailyCodes?.optInt(1, code) ?: code
+            val maxTomorrow = dailyMax?.optDouble(1, maxToday.toDouble())?.toFloat() ?: maxToday
+            val minTomorrow = dailyMin?.optDouble(1, minToday.toDouble())?.toFloat() ?: minToday
+
             val (condition, emoji) = weatherCodeToCondition(code, isDay)
 
             val data = WeatherData(
@@ -98,7 +115,12 @@ class WeatherRepository @Inject constructor(
                 condition = condition,
                 conditionEmoji = emoji,
                 isDay = isDay,
-                feelsLike = feelsLike
+                feelsLike = feelsLike,
+                tempMaxToday = maxToday,
+                tempMinToday = minToday,
+                weatherCodeTomorrow = codeTomorrow,
+                tempMaxTomorrow = maxTomorrow,
+                tempMinTomorrow = minTomorrow
             )
 
             // Cache result
@@ -108,6 +130,11 @@ class WeatherRepository @Inject constructor(
                 .putInt("weather_code", code)
                 .putBoolean("weather_is_day", isDay)
                 .putFloat("weather_feels_like", feelsLike)
+                .putFloat("weather_max_today", maxToday)
+                .putFloat("weather_min_today", minToday)
+                .putInt("weather_code_tomorrow", codeTomorrow)
+                .putFloat("weather_max_tomorrow", maxTomorrow)
+                .putFloat("weather_min_tomorrow", minTomorrow)
                 .putLong("weather_cached_at", now)
                 .putFloat("weather_lat", lat.toFloat())
                 .putFloat("weather_lon", lon.toFloat())
@@ -126,14 +153,20 @@ class WeatherRepository @Inject constructor(
         val code = prefs.getInt("weather_code", 0)
         val isDay = prefs.getBoolean("weather_is_day", true)
         val (condition, emoji) = weatherCodeToCondition(code, isDay)
+        val temp = prefs.getFloat("weather_temp", 0f)
         return WeatherData(
-            temperatureCelsius = prefs.getFloat("weather_temp", 0f),
+            temperatureCelsius = temp,
             weatherCode = code,
             windSpeedKmh = prefs.getFloat("weather_wind", 0f),
             condition = condition,
             conditionEmoji = emoji,
             isDay = isDay,
-            feelsLike = prefs.getFloat("weather_feels_like", 0f)
+            feelsLike = prefs.getFloat("weather_feels_like", 0f),
+            tempMaxToday = prefs.getFloat("weather_max_today", temp),
+            tempMinToday = prefs.getFloat("weather_min_today", temp),
+            weatherCodeTomorrow = prefs.getInt("weather_code_tomorrow", code),
+            tempMaxTomorrow = prefs.getFloat("weather_max_tomorrow", temp),
+            tempMinTomorrow = prefs.getFloat("weather_min_tomorrow", temp)
         )
     }
 

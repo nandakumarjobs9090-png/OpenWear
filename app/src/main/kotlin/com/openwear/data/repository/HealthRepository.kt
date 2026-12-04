@@ -116,22 +116,37 @@ class HealthRepository @Inject constructor(
             }
         }
         scope.launch {
-            bleManager.steps.collect { steps ->
-                steps?.let { stepCount ->
-                    val today = dateFormat.format(Date())
-                    // Prefer watch-decoded calories and distance if they have values,
-                    // otherwise fall back to local settings estimations.
-                    val calories = bleManager.calories.value ?: settings.computeCalories(stepCount)
-                    val distanceM = bleManager.distanceMeters.value ?: settings.computeDistanceMeters(stepCount)
-                    dao.insertSteps(
-                        StepsEntity(
-                            date = today,
-                            count = stepCount,
-                            calories = calories,
-                            distanceMeters = distanceM
-                        )
+            bleManager.dailyStepsFlow.collect { sync ->
+                val calories = settings.computeCalories(sync.totalSteps)
+                val distanceM = settings.computeDistanceMeters(sync.totalSteps)
+                dao.deleteTodaySteps(sync.date)
+                dao.insertSteps(
+                    StepsEntity(
+                        date = sync.date,
+                        count = sync.totalSteps,
+                        calories = calories,
+                        distanceMeters = distanceM
                     )
-                }
+                )
+            }
+        }
+        scope.launch {
+            bleManager.sleepSessionFlow.collect { session ->
+                dao.deleteSleepForDate(session.date)
+                dao.insertSleep(
+                    SleepEntity(
+                        date = session.date,
+                        startTimestamp = session.startTimestamp,
+                        endTimestamp = session.endTimestamp,
+                        totalMs = session.totalMs,
+                        deepMs = session.deepMs,
+                        lightMs = session.lightMs,
+                        remMs = session.remMs,
+                        awakeMs = session.awakeMs,
+                        score = session.score,
+                        efficiency = session.efficiency
+                    )
+                )
             }
         }
         scope.launch {

@@ -50,9 +50,17 @@ sealed class BleConnectionState {
  * Known DIZO Watch R BLE UUIDs
  */
 object DizoUuids {
-    // Talk Go UUIDs observed in the user's BLE service discovery and packet capture.
+    // Talk Go (UTE / GloryFit) UUIDs observed in the user's BLE service discovery and packet capture.
     const val SERVICE_TALKGO_REALTIME = "000055ff-0000-1000-8000-00805f9b34fb"
+    const val CHAR_TALKGO_CMD_WRITE = "000033f1-0000-1000-8000-00805f9b34fb"
     const val CHAR_TALKGO_REALTIME_NOTIFY = "000033f2-0000-1000-8000-00805f9b34fb"
+    const val SERVICE_TALKGO_DATA = "000056ff-0000-1000-8000-00805f9b34fb"
+    const val CHAR_TALKGO_DATA_WRITE = "000034f1-0000-1000-8000-00805f9b34fb"
+    const val CHAR_TALKGO_DATA_NOTIFY = "000034f2-0000-1000-8000-00805f9b34fb"
+
+    // Standard Battery Service
+    const val SERVICE_BATTERY = "0000180f-0000-1000-8000-00805f9b34fb"
+    const val CHAR_BATTERY_LEVEL = "00002a19-0000-1000-8000-00805f9b34fb"
 
     // Service UUIDs
     const val SERVICE_PRIMARY = "000001ff-3c17-d293-8e48-14fe2e4da212"
@@ -83,3 +91,27 @@ object DizoUuids {
     const val DEVICE_NAME_FILTER = "DIZO"
     const val DEVICE_NAME_FULL = "DIZO Watch R"
 }
+
+/**
+ * Aggregated daily steps decoded from 0xB1 / 0xB2 hourly records.
+ */
+data class DailyStepsSync(
+    val date: String, // "yyyy-MM-dd"
+    val totalSteps: Int
+)
+
+/**
+ * Aggregated sleep session decoded from 0x31 + 0x32 sleep packets.
+ */
+data class SleepSessionSync(
+    val date: String, // "yyyy-MM-dd" of the morning after
+    val startTimestamp: Long,
+    val endTimestamp: Long,
+    val totalMs: Long,
+    val deepMs: Long,
+    val lightMs: Long,
+    val remMs: Long,
+    val awakeMs: Long,
+    val score: Int,
+    val efficiency: Float
+)

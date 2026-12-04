@@ -191,6 +191,7 @@ class HomeViewModel @Inject constructor(
                     weatherCondition = data.condition,
                     weatherEmoji = data.conditionEmoji
                 )
+                bleManager.syncWeather(data)
             }
         }
     }

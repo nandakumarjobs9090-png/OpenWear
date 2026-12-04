@@ -55,6 +55,9 @@ interface HealthDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSleep(entity: SleepEntity)
 
+    @Query("DELETE FROM sleep WHERE date = :date")
+    suspend fun deleteSleepForDate(date: String)
+
     @Query("SELECT * FROM sleep ORDER BY date DESC LIMIT 1")
     fun getLastNightSleep(): Flow<SleepEntity?>
 

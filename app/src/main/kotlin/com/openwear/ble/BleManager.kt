@@ -3,6 +3,8 @@ package com.openwear.ble
 import android.bluetooth.*
 import android.content.Context
 import android.util.Log
+import com.openwear.data.repository.SettingsRepository
+import com.openwear.data.repository.WeatherData
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,15 +12,22 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private const val TAG = "OpenWear:BleManager"
 
 @Singleton
 class BleManager @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val settings: SettingsRepository
 ) {
     private var bluetoothGatt: BluetoothGatt? = null
 
@@ -58,6 +67,20 @@ class BleManager @Inject constructor(
     private val _distanceMeters = MutableStateFlow<Float?>(null)
     val distanceMeters: StateFlow<Float?> = _distanceMeters.asStateFlow()
 
+    private val _dailyStepsFlow = MutableSharedFlow<DailyStepsSync>(replay = 10, extraBufferCapacity = 64)
+    val dailyStepsFlow: SharedFlow<DailyStepsSync> = _dailyStepsFlow.asSharedFlow()
+
+    private val _sleepSessionFlow = MutableSharedFlow<SleepSessionSync>(replay = 5, extraBufferCapacity = 32)
+    val sleepSessionFlow: SharedFlow<SleepSessionSync> = _sleepSessionFlow.asSharedFlow()
+
+    // Per-date hourly steps map so 0xB1/0xB2 hourly records aggregate into daily totals.
+    private val hourlyStepsByDate = mutableMapOf<String, MutableMap<Int, Int>>()
+    @Volatile private var pendingSleepDate: String? = null
+    @Volatile private var lastWeather: WeatherData? = null
+
+    private val writeQueue = ArrayDeque<Triple<String, String, ByteArray>>()
+    @Volatile private var isWriting = false
+
     private val gattCallback = object : BluetoothGattCallback() {
 
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -73,6 +96,8 @@ class BleManager @Inject constructor(
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     diagnostic("GATT DISCONNECTED; status=$status")
                     Log.d(TAG, "GATT disconnected (status=$status)")
+                    writeQueue.clear()
+                    isWriting = false
                     _connectionState.value = BleConnectionState.Disconnected
                     bluetoothGatt = null
                 }
@@ -89,8 +114,6 @@ class BleManager @Inject constructor(
             Log.d(TAG, "Services discovered. Enabling notifications...")
             logAllServices(gatt)
             enableNotifications(gatt)
-            // Diagnostic-only build: do not send unverified vendor commands.
-            diagnostic("Automatic time sync and historical sync commands disabled for safe diagnosis")
         }
 
         override fun onCharacteristicChanged(
@@ -121,6 +144,32 @@ class BleManager @Inject constructor(
             }
         }
 
+        @Deprecated("Used for API < 33")
+        override fun onCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                @Suppress("DEPRECATION")
+                val value = characteristic.value ?: return
+                handlePacket(characteristic.service.uuid.toString().lowercase(), characteristic.uuid.toString().lowercase(), value)
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            isWriting = false
+            drainWriteQueue(gatt)
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            diagnostic("MTU changed mtu=$mtu status=$status")
+        }
+
         override fun onDescriptorWrite(
             gatt: BluetoothGatt,
             descriptor: BluetoothGattDescriptor,
@@ -146,6 +195,10 @@ class BleManager @Inject constructor(
         bluetoothGatt?.close()
         notificationIndex = 0
         notificationQueue.clear()
+        writeQueue.clear()
+        isWriting = false
+        hourlyStepsByDate.clear()
+        pendingSleepDate = null
         bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
@@ -161,6 +214,8 @@ class BleManager @Inject constructor(
 
     fun disconnect() {
         Log.d(TAG, "Disconnecting")
+        writeQueue.clear()
+        isWriting = false
         bluetoothGatt?.disconnect()
         bluetoothGatt?.close()
         bluetoothGatt = null
@@ -226,6 +281,7 @@ class BleManager @Inject constructor(
     private fun enableNextNotification(gatt: BluetoothGatt) {
         if (notificationIndex >= notificationQueue.size) {
             Log.d(TAG, "All notifications enabled (${notificationQueue.size} total)")
+            onAllNotificationsEnabled(gatt)
             return
         }
 
@@ -274,11 +330,26 @@ class BleManager @Inject constructor(
     private fun decodePacket(serviceUuid: String, charUuid: String, data: ByteArray) {
         if (data.isEmpty()) return
 
-        // Talk Go capture: manual heart-rate measurement streams E5 11 00 <bpm>
-        // on service 000055ff / characteristic 000033f2.
         if (serviceUuid == DizoUuids.SERVICE_TALKGO_REALTIME.lowercase() &&
-            charUuid == DizoUuids.CHAR_TALKGO_REALTIME_NOTIFY.lowercase()) {
+            charUuid == DizoUuids.CHAR_TALKGO_REALTIME_NOTIFY.lowercase()
+        ) {
             decodeTalkGoRealtime(data)
+            return
+        }
+
+        if (serviceUuid == DizoUuids.SERVICE_TALKGO_DATA.lowercase() &&
+            charUuid == DizoUuids.CHAR_TALKGO_DATA_NOTIFY.lowercase()
+        ) {
+            decodeTalkGoData(data)
+            return
+        }
+
+        if (charUuid == DizoUuids.CHAR_BATTERY_LEVEL.lowercase()) {
+            val pct = data[0].toInt() and 0xFF
+            if (pct in 0..100) {
+                _battery.value = pct
+                Log.d(TAG, "Battery decoded from 0x2A19: $pct%")
+            }
             return
         }
 
@@ -288,30 +359,212 @@ class BleManager @Inject constructor(
         }
     }
 
+    private fun onAllNotificationsEnabled(gatt: BluetoothGatt) {
+        val isTalkGo = gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) != null
+        if (isTalkGo) {
+            diagnostic("Talk Go (55FF/56FF) detected — starting time, user info, battery, steps, sleep & weather sync")
+            gatt.requestMtu(247)
+            runTalkGoInitialSync(gatt)
+        } else {
+            syncTime(gatt)
+        }
+    }
+
+    private fun runTalkGoInitialSync(gatt: BluetoothGatt) {
+        syncTime(gatt)
+        syncUnitsAndClock()
+        syncUserInfo()
+        enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xA2.toByte()))
+        requestSync()
+        lastWeather?.let { syncWeather(it) }
+
+        val batteryChar = gatt.getService(UUID.fromString(DizoUuids.SERVICE_BATTERY))
+            ?.getCharacteristic(UUID.fromString(DizoUuids.CHAR_BATTERY_LEVEL))
+        if (batteryChar != null) {
+            gatt.readCharacteristic(batteryChar)
+        }
+    }
+
     /**
-     * Decode the Talk Go's observed manual heart-rate notification.
-     * Captured packets use E5 11 00 XX on 000055ff/000033f2.
-     * XX is the BPM byte (e.g. 0x53 = 83, 0x58 = 88).
-     * A zero value is treated as no current measurement, not 0 BPM.
+     * Decode Talk Go command notifications on 000055ff / 000033f2 (UTE / GloryFit protocol).
      */
     private fun decodeTalkGoRealtime(data: ByteArray) {
-        if (data.size != 4 ||
-            (data[0].toInt() and 0xFF) != 0xE5 ||
-            (data[1].toInt() and 0xFF) != 0x11 ||
-            (data[2].toInt() and 0xFF) != 0x00) {
-            Log.d(TAG, "Talk Go realtime packet not recognised: ${data.joinToString(" ") { "%02X".format(it) }}")
-            return
-        }
+        val op = data[0].toInt() and 0xFF
+        when (op) {
+            0xE5 -> {
+                // Live HR stream: E5 11 00 <bpm>
+                if (data.size == 4 && (data[1].toInt() and 0xFF) == 0x11 && (data[2].toInt() and 0xFF) == 0x00) {
+                    val bpm = data[3].toInt() and 0xFF
+                    if (bpm == 0) {
+                        _heartRate.value = null
+                    } else if (bpm in 30..220) {
+                        _heartRate.value = bpm
+                        Log.d(TAG, "Talk Go live heart rate: $bpm bpm")
+                    }
+                }
+            }
+            0xF7 -> {
+                // Auto HR sample: F7 03 yyyy MM dd HH bin <bpm>
+                if (data.size >= 9 && (data[1].toInt() and 0xFF) == 0x03) {
+                    val bpm = data[8].toInt() and 0xFF
+                    if (bpm in 30..220) {
+                        _heartRate.value = bpm
+                        Log.d(TAG, "Talk Go auto HR sample: $bpm bpm")
+                    }
+                }
+            }
+            0xB1, 0xB2 -> {
+                // Hourly steps record (18 bytes): op yyyy(BE) MM dd HH steps(BE) ...
+                if (data.size == 18) {
+                    val year = ((data[1].toInt() and 0xFF) shl 8) or (data[2].toInt() and 0xFF)
+                    val month = data[3].toInt() and 0xFF
+                    val day = data[4].toInt() and 0xFF
+                    val hour = (data[5].toInt() and 0xFF) % 24
+                    val hourSteps = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
 
-        val bpm = data[3].toInt() and 0xFF
-        if (bpm == 0) {
-            _heartRate.value = null
-            Log.d(TAG, "Talk Go heart-rate stream reports no active reading")
-        } else if (bpm in 30..220) {
-            _heartRate.value = bpm
-            Log.d(TAG, "Talk Go live heart rate: $bpm bpm")
+                    if (year in 2020..2099 && month in 1..12 && day in 1..31) {
+                        val dateStr = String.format(Locale.US, "%04d-%02d-%02d", year, month, day)
+                        val dayMap = synchronized(hourlyStepsByDate) {
+                            val map = hourlyStepsByDate.getOrPut(dateStr) { mutableMapOf() }
+                            val prev = map[hour] ?: 0
+                            // Guard against midnight/hour-rollover zero-push overwriting an existing hour total
+                            if (op == 0xB2 || hourSteps >= prev) {
+                                map[hour] = hourSteps
+                            }
+                            map.toMap()
+                        }
+                        val dailyTotal = dayMap.values.sum()
+                        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                        if (dateStr == todayStr) {
+                            _steps.value = dailyTotal
+                            _calories.value = settings.computeCalories(dailyTotal)
+                            _distanceMeters.value = settings.computeDistanceMeters(dailyTotal)
+                        }
+                        _dailyStepsFlow.tryEmit(DailyStepsSync(date = dateStr, totalSteps = dailyTotal))
+                        Log.d(TAG, "Talk Go steps [${if (op == 0xB1) "RT" else "HIST"}] $dateStr h=$hour hourSteps=$hourSteps dailyTotal=$dailyTotal")
+                    }
+                }
+            }
+            0x31 -> {
+                // Sleep session header: 31 01 yyyy(BE) MM dd count
+                if (data.size >= 7 && (data[1].toInt() and 0xFF) == 0x01) {
+                    val year = ((data[2].toInt() and 0xFF) shl 8) or (data[3].toInt() and 0xFF)
+                    val month = data[4].toInt() and 0xFF
+                    val day = data[5].toInt() and 0xFF
+                    if (year in 2020..2099 && month in 1..12 && day in 1..31) {
+                        val dateStr = String.format(Locale.US, "%04d-%02d-%02d", year, month, day)
+                        pendingSleepDate = dateStr
+                        Log.d(TAG, "Talk Go sleep header for session date: $dateStr")
+                    }
+                }
+            }
+            0xA2 -> {
+                // Battery: A2 <pct> [charging]
+                if (data.size >= 2) {
+                    val pct = data[1].toInt() and 0xFF
+                    if (pct in 0..100) {
+                        _battery.value = pct
+                        Log.d(TAG, "Talk Go battery: $pct%")
+                    }
+                }
+            }
+            0x34 -> {
+                // SpO2: 34 00 00 <spo2> or 34 11 00 <spo2>
+                if (data.size >= 4 && (data[2].toInt() and 0xFF) == 0x00) {
+                    val spo2 = data[3].toInt() and 0xFF
+                    if (spo2 in 70..100) {
+                        _spO2.value = spo2
+                        Log.d(TAG, "Talk Go SpO2: $spo2%")
+                    }
+                }
+            }
+            else -> {
+                Log.d(TAG, "Talk Go 33F2 packet: ${data.joinToString(" ") { "%02X".format(it) }}")
+            }
+        }
+    }
+
+    /**
+     * Decode Talk Go data-channel notifications on 000056ff / 000034f2 (sleep stages, etc.).
+     */
+    private fun decodeTalkGoData(data: ByteArray) {
+        val op = data[0].toInt() and 0xFF
+        if (op == 0x32 && data.size >= 7 && (data.size - 1) % 6 == 0) {
+            val sessionDateStr = pendingSleepDate ?: SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val parts = sessionDateStr.split("-")
+            if (parts.size != 3) return
+            val baseCal = Calendar.getInstance().apply {
+                set(Calendar.YEAR, parts[0].toInt())
+                set(Calendar.MONTH, parts[1].toInt() - 1)
+                set(Calendar.DAY_OF_MONTH, parts[2].toInt())
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+
+            var deepMs = 0L
+            var lightMs = 0L
+            var remMs = 0L
+            var awakeMs = 0L
+            var startTs = Long.MAX_VALUE
+            var endTs = 0L
+            var afterMidnight = false
+
+            var o = 1
+            while (o + 5 < data.size) {
+                val hh = (data[o].toInt() and 0xFF) % 24
+                val mm = (data[o + 1].toInt() and 0xFF) % 60
+                val stage = data[o + 2].toInt() and 0xFF
+                val durMin = ((data[o + 4].toInt() and 0xFF) shl 8) or (data[o + 5].toInt() and 0xFF)
+                val durMs = durMin * 60_000L
+
+                val stageCal = (baseCal.clone() as Calendar).apply {
+                    if (hh > 12 && !afterMidnight) {
+                        add(Calendar.DAY_OF_YEAR, -1)
+                    } else {
+                        afterMidnight = true
+                    }
+                    set(Calendar.HOUR_OF_DAY, hh)
+                    set(Calendar.MINUTE, mm)
+                }
+                val sStart = stageCal.timeInMillis
+                val sEnd = sStart + durMs
+                if (sStart < startTs) startTs = sStart
+                if (sEnd > endTs) endTs = sEnd
+
+                when (stage) {
+                    1 -> deepMs += durMs
+                    2 -> lightMs += durMs
+                    3 -> awakeMs += durMs
+                    4 -> remMs += durMs
+                    else -> lightMs += durMs
+                }
+                o += 6
+            }
+
+            val totalSleepMs = deepMs + lightMs + remMs
+            if (totalSleepMs > 0 && startTs != Long.MAX_VALUE) {
+                val totalSpanMs = (totalSleepMs + awakeMs).coerceAtLeast(1L)
+                val efficiency = (totalSleepMs.toFloat() / totalSpanMs.toFloat()).coerceIn(0f, 1f)
+                val durationScore = ((totalSleepMs / (8f * 3600_000f)) * 70f).coerceIn(0f, 70f)
+                val score = (durationScore + efficiency * 30f).roundToInt().coerceIn(0, 100)
+
+                val session = SleepSessionSync(
+                    date = sessionDateStr,
+                    startTimestamp = startTs,
+                    endTimestamp = endTs,
+                    totalMs = totalSleepMs,
+                    deepMs = deepMs,
+                    lightMs = lightMs,
+                    remMs = remMs,
+                    awakeMs = awakeMs,
+                    score = score,
+                    efficiency = efficiency
+                )
+                _sleepSessionFlow.tryEmit(session)
+                Log.d(TAG, "Talk Go sleep decoded: date=$sessionDateStr totalMin=${totalSleepMs / 60_000} deep=${deepMs / 60_000} light=${lightMs / 60_000} awake=${awakeMs / 60_000}")
+            }
         } else {
-            Log.w(TAG, "Ignoring out-of-range Talk Go heart-rate value: $bpm")
+            Log.d(TAG, "Talk Go 34F2 packet: ${data.joinToString(" ") { "%02X".format(it) }}")
         }
     }
 
@@ -398,73 +651,181 @@ class BleManager @Inject constructor(
         // Protocol being decoded — expand as more packets are captured
     }
 
-    /**
-     * Write a command to the watch (FF02 characteristic).
-     * Commands follow: [type][subtype][...payload]
-     */
-    fun writeCommand(serviceUuid: String, charUuid: String, data: ByteArray) {
-        val gatt = bluetoothGatt ?: return
+    private fun enqueueWrite(serviceUuid: String, charUuid: String, data: ByteArray) {
+        synchronized(writeQueue) {
+            writeQueue.addLast(Triple(serviceUuid, charUuid, data))
+        }
+        bluetoothGatt?.let { drainWriteQueue(it) }
+    }
+
+    private fun drainWriteQueue(gatt: BluetoothGatt) {
+        val next = synchronized(writeQueue) {
+            if (isWriting || writeQueue.isEmpty()) return
+            isWriting = true
+            writeQueue.removeFirst()
+        }
+        val (serviceUuid, charUuid, data) = next
         val characteristic = gatt
             .getService(UUID.fromString(serviceUuid))
-            ?.getCharacteristic(UUID.fromString(charUuid)) ?: return
+            ?.getCharacteristic(UUID.fromString(charUuid))
+        if (characteristic == null) {
+            isWriting = false
+            drainWriteQueue(gatt)
+            return
+        }
 
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        val started = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             gatt.writeCharacteristic(
                 characteristic,
                 data,
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            )
+            ) == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             characteristic.value = data
             @Suppress("DEPRECATION")
             gatt.writeCharacteristic(characteristic)
         }
+        if (!started) {
+            Log.w(TAG, "writeCharacteristic failed to start for $charUuid opcode=0x${"%02X".format(data.firstOrNull() ?: 0)}")
+            isWriting = false
+            drainWriteQueue(gatt)
+        }
+    }
+
+    /**
+     * Write a command to the watch.
+     */
+    fun writeCommand(serviceUuid: String, charUuid: String, data: ByteArray) {
+        enqueueWrite(serviceUuid, charUuid, data)
     }
 
     /**
      * Sync current time to the watch.
-     * Standard BLE time sync command following the format:
-     * [0x01] [year_high] [year_low] [month] [day] [hour] [minute] [second] [day_of_week]
+     * Talk Go (UTE/GloryFit) uses 0xA3 [year_hi] [year_lo] [month] [day] [hour] [minute] [second] on 55FF/33F1.
      */
     private fun syncTime(gatt: BluetoothGatt) {
-        val calendar = java.util.Calendar.getInstance()
-        val year = calendar.get(java.util.Calendar.YEAR)
-        val month = (calendar.get(java.util.Calendar.MONTH) + 1).toByte()
-        val day = calendar.get(java.util.Calendar.DAY_OF_MONTH).toByte()
-        val hour = calendar.get(java.util.Calendar.HOUR_OF_DAY).toByte()
-        val minute = calendar.get(java.util.Calendar.MINUTE).toByte()
-        val second = calendar.get(java.util.Calendar.SECOND).toByte()
-        val dayOfWeek = calendar.get(java.util.Calendar.DAY_OF_WEEK).toByte() // 1 = Sunday, 2 = Monday...
+        val calendar = Calendar.getInstance()
+        val year = calendar.get(Calendar.YEAR)
+        val month = (calendar.get(Calendar.MONTH) + 1).toByte()
+        val day = calendar.get(Calendar.DAY_OF_MONTH).toByte()
+        val hour = calendar.get(Calendar.HOUR_OF_DAY).toByte()
+        val minute = calendar.get(Calendar.MINUTE).toByte()
+        val second = calendar.get(Calendar.SECOND).toByte()
 
-        val cmd = byteArrayOf(
-            0x01,
-            ((year shr 8) and 0xFF).toByte(),
-            (year and 0xFF).toByte(),
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            dayOfWeek
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) != null) {
+            val cmd = byteArrayOf(
+                0xA3.toByte(),
+                ((year shr 8) and 0xFF).toByte(),
+                (year and 0xFF).toByte(),
+                month,
+                day,
+                hour,
+                minute,
+                second
+            )
+            Log.d(TAG, "Talk Go syncing time (0xA3): $year-$month-$day $hour:$minute:$second")
+            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, cmd)
+        } else {
+            val dayOfWeek = calendar.get(Calendar.DAY_OF_WEEK).toByte()
+            val cmd = byteArrayOf(
+                0x01,
+                ((year shr 8) and 0xFF).toByte(),
+                (year and 0xFF).toByte(),
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                dayOfWeek
+            )
+            enqueueWrite(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, cmd)
+        }
+    }
+
+    private fun syncUnitsAndClock() {
+        val distUnit = if (settings.isMetric.value) 0x01 else 0x02 // 1=km, 2=mi
+        val clockFmt = 0x01 // 1=24h, 2=12h
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0xA0.toByte(), distUnit.toByte(), clockFmt.toByte())
         )
-        Log.d(TAG, "Syncing time to watch: Year=$year, Month=$month, Day=$day, Time=$hour:$minute:$second")
-        writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, cmd)
+    }
+
+    private fun syncUserInfo() {
+        val height = settings.heightCm.value.coerceIn(100, 250)
+        val weight = settings.weightKg.value.coerceIn(20, 250)
+        val goal = settings.stepsGoal.value.coerceIn(1000, 50000)
+        val cmd = byteArrayOf(
+            0xA9.toByte(),
+            ((height shr 8) and 0xFF).toByte(), (height and 0xFF).toByte(),
+            ((weight shr 8) and 0xFF).toByte(), (weight and 0xFF).toByte(),
+            0x05, 0x00, 0x00,
+            ((goal shr 8) and 0xFF).toByte(), (goal and 0xFF).toByte(),
+            0x01, 0xFF.toByte(), 0x00, 30,
+            0x01, 0x00, 0x02, 0x01, 0x00
+        )
+        enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, cmd)
     }
 
     /**
-     * Request historical data sync from the watch.
+     * Push 2-day weather forecast to the watch via Talk Go opcode 0xCA.
+     */
+    fun syncWeather(weather: WeatherData) {
+        lastWeather = weather
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) return
+
+        val condToday = wmoToUteWeatherCode(weather.weatherCode).toByte()
+        val curTemp = encodeUteTemp(weather.temperatureCelsius.roundToInt())
+        val lowToday = encodeUteTemp(weather.tempMinToday.roundToInt())
+        val highToday = encodeUteTemp(weather.tempMaxToday.roundToInt())
+        val condTomorrow = wmoToUteWeatherCode(weather.weatherCodeTomorrow).toByte()
+        val lowTomorrow = encodeUteTemp(weather.tempMinTomorrow.roundToInt())
+        val highTomorrow = encodeUteTemp(weather.tempMaxTomorrow.roundToInt())
+
+        val cmd = byteArrayOf(
+            0xCA.toByte(),
+            condToday, 0x00, curTemp, lowToday, highToday,
+            0x00, 0x00, 0x00, 0x00,
+            condTomorrow, 0x00, lowTomorrow, highTomorrow
+        )
+        Log.d(TAG, "Talk Go pushing weather (0xCA): cur=${weather.temperatureCelsius}C code=$condToday")
+        enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, cmd)
+    }
+
+    private fun encodeUteTemp(tempC: Int): Byte {
+        return if (tempC < 0) ((abs(tempC) and 0x7F) or 0x80).toByte() else (tempC and 0x7F).toByte()
+    }
+
+    private fun wmoToUteWeatherCode(wmo: Int): Int = when (wmo) {
+        0 -> 1          // Sunny / Clear
+        1, 2 -> 2       // Cloudy
+        3 -> 3          // Overcast
+        45, 48 -> 12    // Fog / Haze
+        51, 53, 55, 61, 80 -> 4 // Light rain
+        63, 65, 81, 82 -> 5     // Rain / Showers
+        71, 73, 75, 77, 85, 86 -> 8 // Snow
+        95, 96, 99 -> 6 // Thunderstorm
+        else -> 2
+    }
+
+    /**
+     * Request historical data sync from the watch (steps, sleep, HR, SpO2).
      */
     fun requestSync() {
-        Log.d(TAG, "Requesting historical data sync from watch (steps, sleep, heart rate, SpO2)")
-        // 0x03 0x01 -> sync steps/activity history
-        writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x01))
-        // 0x03 0x02 -> sync sleep history
-        writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x02))
-        // 0x03 0x03 -> sync heart rate history
-        writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x03))
-        // 0x03 0x04 -> sync SpO2 history
-        writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x04))
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) != null) {
+            Log.d(TAG, "Talk Go requesting steps (B2 FA) and sleep (31 01) sync")
+            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xB2.toByte(), 0xFA.toByte()))
+            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0x31, 0x01))
+        } else {
+            writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x01))
+            writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x02))
+            writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x03))
+            writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x04))
+        }
     }
 
     /**
