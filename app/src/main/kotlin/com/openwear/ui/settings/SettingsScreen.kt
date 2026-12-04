@@ -31,6 +31,22 @@ fun SettingsScreen(
     val notifySteps by viewModel.notifySteps.collectAsState()
     val notifyHr by viewModel.notifyHr.collectAsState()
 
+    val raiseToWake by viewModel.raiseToWake.collectAsState()
+    val clock24h by viewModel.clock24h.collectAsState()
+    val continuousHr24h by viewModel.continuousHr24h.collectAsState()
+    val autoSpo2 by viewModel.autoSpo2.collectAsState()
+    val watchNotifications by viewModel.watchNotifications.collectAsState()
+    val sedentaryEnabled by viewModel.sedentaryEnabled.collectAsState()
+    val sedentaryIntervalMin by viewModel.sedentaryIntervalMin.collectAsState()
+    val drinkWaterEnabled by viewModel.drinkWaterEnabled.collectAsState()
+    val drinkWaterIntervalMin by viewModel.drinkWaterIntervalMin.collectAsState()
+    val dndEnabled by viewModel.dndEnabled.collectAsState()
+    val dndStartHour by viewModel.dndStartHour.collectAsState()
+    val dndEndHour by viewModel.dndEndHour.collectAsState()
+    val alarmEnabled by viewModel.alarmEnabled.collectAsState()
+    val alarmHour by viewModel.alarmHour.collectAsState()
+    val alarmMinute by viewModel.alarmMinute.collectAsState()
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -136,6 +152,94 @@ fun SettingsScreen(
                     checked = notifyHr,
                     onCheckedChange = viewModel::setNotifyHr
                 )
+            }
+        }
+
+        // Watch Controls & Reminders
+        item {
+            SettingsSection(title = "Watch Controls & Reminders", icon = Icons.Default.Watch, tint = TealPrimary) {
+                ToggleSetting(
+                    label = "Forward Phone Notifications",
+                    description = "Push WhatsApp, SMS, and app alerts to watch",
+                    checked = watchNotifications,
+                    onCheckedChange = viewModel::setWatchNotifications
+                )
+                Spacer(Modifier.height(12.dp))
+                ToggleSetting(
+                    label = "24-Hour Clock",
+                    description = "Use 24h time format on the watch",
+                    checked = clock24h,
+                    onCheckedChange = viewModel::setClock24h
+                )
+                Spacer(Modifier.height(12.dp))
+                ToggleSetting(
+                    label = "Raise-to-Wake",
+                    description = "Turn on watch screen when raising your wrist",
+                    checked = raiseToWake,
+                    onCheckedChange = viewModel::setRaiseToWake
+                )
+                Spacer(Modifier.height(12.dp))
+                ToggleSetting(
+                    label = "24h Continuous Heart Rate",
+                    description = "Record 10-minute HR bins throughout the day",
+                    checked = continuousHr24h,
+                    onCheckedChange = viewModel::setContinuousHr24h
+                )
+                Spacer(Modifier.height(12.dp))
+                ToggleSetting(
+                    label = "Auto SpO2 Monitoring",
+                    description = "Periodically measure blood oxygen",
+                    checked = autoSpo2,
+                    onCheckedChange = viewModel::setAutoSpo2
+                )
+                Spacer(Modifier.height(12.dp))
+                ToggleSetting(
+                    label = "Do Not Disturb",
+                    description = "Silence watch alerts & raise-to-wake during quiet hours",
+                    checked = dndEnabled,
+                    onCheckedChange = viewModel::setDndEnabled
+                )
+                if (dndEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    NumberStepSetting("DND Start Hour", dndStartHour, 1, 0, 23, "h", viewModel::setDndStartHour)
+                    Spacer(Modifier.height(8.dp))
+                    NumberStepSetting("DND End Hour", dndEndHour, 1, 0, 23, "h", viewModel::setDndEndHour)
+                }
+                Spacer(Modifier.height(12.dp))
+                ToggleSetting(
+                    label = "Watch Alarm",
+                    description = "Daily vibrating alarm on the watch",
+                    checked = alarmEnabled,
+                    onCheckedChange = viewModel::setAlarmEnabled
+                )
+                if (alarmEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    NumberStepSetting("Alarm Hour", alarmHour, 1, 0, 23, "h", viewModel::setAlarmHour)
+                    Spacer(Modifier.height(8.dp))
+                    NumberStepSetting("Alarm Minute", alarmMinute, 5, 0, 55, "m", viewModel::setAlarmMinute)
+                }
+                Spacer(Modifier.height(12.dp))
+                ToggleSetting(
+                    label = "Sedentary Reminder",
+                    description = "Remind you to move when idle (09:00–21:00)",
+                    checked = sedentaryEnabled,
+                    onCheckedChange = viewModel::setSedentaryEnabled
+                )
+                if (sedentaryEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    NumberStepSetting("Idle Interval", sedentaryIntervalMin, 15, 30, 180, "min", viewModel::setSedentaryIntervalMin)
+                }
+                Spacer(Modifier.height(12.dp))
+                ToggleSetting(
+                    label = "Drink Water Reminder",
+                    description = "Hydration reminder on your watch (08:00–22:00)",
+                    checked = drinkWaterEnabled,
+                    onCheckedChange = viewModel::setDrinkWaterEnabled
+                )
+                if (drinkWaterEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    NumberStepSetting("Hydration Interval", drinkWaterIntervalMin, 15, 30, 180, "min", viewModel::setDrinkWaterIntervalMin)
+                }
             }
         }
 

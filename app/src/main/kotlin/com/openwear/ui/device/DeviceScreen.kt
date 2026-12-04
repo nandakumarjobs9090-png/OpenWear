@@ -136,8 +136,15 @@ fun DeviceScreen(
             }
         }
 
-        // Device info
+        // Device info & Quick Actions
         if (uiState.connectionState is BleConnectionState.Connected) {
+            item {
+                WatchQuickActionsCard(
+                    onFindWatch = { viewModel.findWatch() },
+                    onSyncNow = { viewModel.syncNow() },
+                    onTestAlert = { viewModel.sendTestNotification() }
+                )
+            }
             item {
                 DeviceInfoCard(
                     name = uiState.connectedDeviceName ?: "DIZO Watch R",
@@ -415,6 +422,81 @@ private fun BleHelpCard() {
             Row(modifier = Modifier.padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("•", color = BluePrimary, style = MaterialTheme.typography.bodySmall)
                 Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchQuickActionsCard(
+    onFindWatch: () -> Unit,
+    onSyncNow: () -> Unit,
+    onTestAlert: () -> Unit
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val notifEnabled = remember {
+        androidx.core.app.NotificationManagerCompat
+            .getEnabledListenerPackages(context)
+            .contains(context.packageName)
+    }
+
+    StatCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        Text(
+            "Watch Quick Actions",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(bottom = 12.dp)
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = onFindWatch,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = TealPrimary),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+            ) {
+                Text("Find Watch", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
+            Button(
+                onClick = onSyncNow,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = BluePrimary),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+            ) {
+                Text("Sync Now", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onTestAlert,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+            ) {
+                Text("Test Alert", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                if (notifEnabled) "Notification forwarding: Active" else "Notification access: Disabled",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (notifEnabled) TealPrimary else OrangePrimary
+            )
+            TextButton(
+                onClick = {
+                    context.startActivity(
+                        android.content.Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                    )
+                }
+            ) {
+                Text(if (notifEnabled) "Manage" else "Enable")
             }
         }
     }

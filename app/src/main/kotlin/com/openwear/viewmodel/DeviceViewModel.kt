@@ -114,4 +114,16 @@ class DeviceViewModel @Inject constructor(
     fun disconnect() {
         bleManager.disconnect()
     }
+
+    fun findWatch() {
+        bleManager.findWatch()
+    }
+
+    fun syncNow() {
+        bleManager.requestSync()
+    }
+
+    fun sendTestNotification() {
+        bleManager.sendWatchNotification("OpenWear: Notifications connected!", 4)
+    }
 }

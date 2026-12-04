@@ -18,6 +18,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- Storage for log export -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
@@ -50,6 +51,17 @@
             android:name=".ble.BleConnectionService"
             android:foregroundServiceType="connectedDevice"
             android:exported="false" />
+
+        <!-- Notification Listener for Watch Alerts (0xC5) -->
+        <service
+            android:name=".ble.OpenWearNotificationListener"
+            android:label="OpenWear Watch Notifications"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <!-- Boot Receiver -->
         <receiver

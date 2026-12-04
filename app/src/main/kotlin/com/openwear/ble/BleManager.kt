@@ -2,8 +2,14 @@ package com.openwear.ble
 
 import android.bluetooth.*
 import android.content.Context
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import com.openwear.data.repository.SettingsRepository
 import com.openwear.data.repository.WeatherData
@@ -85,6 +91,7 @@ class BleManager @Inject constructor(
     private val hourlyStepsByDate = mutableMapOf<String, MutableMap<Int, Int>>()
     @Volatile private var pendingSleepDate: String? = null
     @Volatile private var lastWeather: WeatherData? = null
+    @Volatile private var activeRingtone: Ringtone? = null
 
     private sealed class BleGattOp(val serviceUuid: String, val charUuid: String) {
         class Read(serviceUuid: String, charUuid: String) : BleGattOp(serviceUuid, charUuid)
@@ -427,10 +434,9 @@ class BleManager @Inject constructor(
         enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0x26, 0x01))
         enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xF9.toByte(), 0xAA.toByte()))
 
-        // Sync time, units, profile, battery, and history
+        // Sync time, units, profile, watch settings, battery, and history
         syncTime(gatt)
-        syncUnitsAndClock()
-        syncUserInfo()
+        applyWatchSettings()
         enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xA2.toByte()))
         requestSync()
         lastWeather?.let { syncWeather(it) }
@@ -577,6 +583,17 @@ class BleManager @Inject constructor(
                     if (pct in 0..100) {
                         _battery.value = pct
                         Log.d(TAG, "Talk Go battery: $pct%")
+                    }
+                }
+            }
+            0xD1 -> {
+                // Find Phone from watch: D1 0A [01|00]
+                if (data.size >= 2 && (data[1].toInt() and 0xFF) == 0x0A) {
+                    val stop = data.size >= 4 && (data[3].toInt() and 0xFF) == 0x00
+                    if (stop) {
+                        stopFindPhoneAlert()
+                    } else {
+                        triggerFindPhoneAlert()
                     }
                 }
             }
@@ -950,7 +967,7 @@ class BleManager @Inject constructor(
 
     private fun syncUnitsAndClock() {
         val distUnit = if (settings.isMetric.value) 0x01 else 0x02 // 1=km, 2=mi
-        val clockFmt = 0x01 // 1=24h, 2=12h
+        val clockFmt = if (settings.clock24h.value) 0x01 else 0x02 // 1=24h, 2=12h
         enqueueWrite(
             DizoUuids.SERVICE_TALKGO_REALTIME,
             DizoUuids.CHAR_TALKGO_CMD_WRITE,
@@ -962,16 +979,201 @@ class BleManager @Inject constructor(
         val height = settings.heightCm.value.coerceIn(100, 250)
         val weight = settings.weightKg.value.coerceIn(20, 250)
         val goal = settings.stepsGoal.value.coerceIn(1000, 50000)
+        val raiseWrist = if (settings.raiseToWake.value) 0x01 else 0x00
+        val tempUnit = if (settings.isMetric.value) 0x02 else 0x01 // 2=Celsius, 1=Fahrenheit
         val cmd = byteArrayOf(
             0xA9.toByte(),
             ((height shr 8) and 0xFF).toByte(), (height and 0xFF).toByte(),
             ((weight shr 8) and 0xFF).toByte(), (weight and 0xFF).toByte(),
             0x05, 0x00, 0x00,
             ((goal shr 8) and 0xFF).toByte(), (goal and 0xFF).toByte(),
-            0x01, 0xFF.toByte(), 0x00, 30,
-            0x01, 0x00, 0x02, 0x01, 0x00
+            raiseWrist.toByte(), 0xFF.toByte(), 0x00, 30,
+            0x01, 0x00, tempUnit.toByte(), 0x01, 0x00
         )
         enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, cmd)
+    }
+
+    /**
+     * Push all user-configured watch settings, reminders, alarms, and DND to the watch.
+     */
+    fun applyWatchSettings() {
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) return
+
+        syncUnitsAndClock()
+        syncUserInfo()
+
+        // Daily steps goal (3F 04 01 <u32 BE>)
+        val goal = settings.stepsGoal.value.coerceIn(1000, 50000)
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(
+                0x3F, 0x04, 0x01,
+                ((goal shr 24) and 0xFF).toByte(),
+                ((goal shr 16) and 0xFF).toByte(),
+                ((goal shr 8) and 0xFF).toByte(),
+                (goal and 0xFF).toByte()
+            )
+        )
+
+        // 24h continuous HR (F7 01 = on, F7 02 = off)
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0xF7.toByte(), if (settings.continuousHr24h.value) 0x01 else 0x02)
+        )
+
+        // Auto SpO2 (34 03 <on> 00 <interval_min>)
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0x34, 0x03, if (settings.autoSpo2.value) 0x01 else 0x00, 0x00, 0x1E)
+        )
+
+        // Sedentary reminder (D3 <on> <interval> 02 03 01 00 09 00 21 00 01)
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(
+                0xD3.toByte(),
+                if (settings.sedentaryEnabled.value) 0x01 else 0x00,
+                settings.sedentaryIntervalMin.value.coerceIn(15, 180).toByte(),
+                0x02, 0x03, 0x01, 0x00,
+                0x09, 0x00, 0x15, 0x00, 0x01
+            )
+        )
+
+        // Drink water reminder (D4 <on> <interval> 02 03 01 00 08 00 22 00 01)
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(
+                0xD4.toByte(),
+                if (settings.drinkWaterEnabled.value) 0x01 else 0x00,
+                settings.drinkWaterIntervalMin.value.coerceIn(15, 180).toByte(),
+                0x02, 0x03, 0x01, 0x00,
+                0x08, 0x00, 0x16, 0x00, 0x01
+            )
+        )
+
+        // Do Not Disturb (D7 <flags> <fromH> 00 <toH> 00 <switch>)
+        val dndOn = settings.dndEnabled.value
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(
+                0xD7.toByte(),
+                if (dndOn) 0x0F else 0x00,
+                settings.dndStartHour.value.toByte(), 0x00,
+                settings.dndEndHour.value.toByte(), 0x00,
+                if (dndOn) 0x01 else 0x00
+            )
+        )
+
+        // Classic Alarm 0 (AB 7F <HH> <mm> <02|00> 0A <02|00> 00 00)
+        val alarmOn = settings.alarmEnabled.value
+        val alarmFlag = (if (alarmOn) 0x02 else 0x00).toByte()
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(
+                0xAB.toByte(), 0x7F,
+                settings.alarmHour.value.toByte(),
+                settings.alarmMinute.value.toByte(),
+                alarmFlag, 0x0A, alarmFlag, 0x00, 0x00
+            )
+        )
+        diagnostic("WATCH SETTINGS APPLIED: 24h=${settings.clock24h.value} raise=${settings.raiseToWake.value} hr24=${settings.continuousHr24h.value} spo2=${settings.autoSpo2.value} dnd=$dndOn alarm=$alarmOn")
+    }
+
+    /**
+     * Buzz/vibrate the watch to help locate it (AB 00 00 00 01 02 07 01).
+     */
+    fun findWatch() {
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) return
+        diagnostic("FIND WATCH (0xAB)")
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0xAB.toByte(), 0x00, 0x00, 0x00, 0x01, 0x02, 0x07, 0x01)
+        )
+    }
+
+    /**
+     * Forward a phone notification to the watch via chunked UTF-16BE 0xC5 packets.
+     * appType: 3=SMS, 4=Generic, 6=Twitter, 7=WhatsApp, 9=Messenger, 13=Instagram, 19=Email, 24=Telegram.
+     */
+    fun sendWatchNotification(text: String, appType: Int = 4) {
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) return
+        if (text.isBlank()) return
+
+        val payload = text.take(127).toByteArray(Charsets.UTF_16BE)
+        val chunks = mutableListOf<ByteArray>()
+        var offset = 0
+        while (offset < payload.size) {
+            val end = (offset + 16).coerceAtMost(payload.size)
+            chunks.add(payload.copyOfRange(offset, end))
+            offset = end
+        }
+        if (chunks.isEmpty()) chunks.add(ByteArray(0))
+
+        // Chunk 0: C5 00 <type> <totalBytes> + chunk0
+        val firstPacket = byteArrayOf(0xC5.toByte(), 0x00, appType.toByte(), payload.size.toByte()) + chunks[0]
+        enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, firstPacket) { pkt ->
+            pkt.size >= 2 && (pkt[0].toInt() and 0xFF) == 0xC5 && (pkt[1].toInt() and 0xFF) == 0x00
+        }
+
+        for (idx in 1 until chunks.size) {
+            val p = byteArrayOf(0xC5.toByte(), idx.toByte()) + chunks[idx]
+            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, p) { pkt ->
+                pkt.size >= 2 && (pkt[0].toInt() and 0xFF) == 0xC5 && (pkt[1].toInt() and 0xFF) == idx
+            }
+        }
+
+        // End marker: C5 FD
+        enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xC5.toByte(), 0xFD.toByte())) { pkt ->
+            pkt.size >= 2 && (pkt[0].toInt() and 0xFF) == 0xC5 && (pkt[1].toInt() and 0xFF) == 0xFD
+        }
+    }
+
+    private fun triggerFindPhoneAlert() {
+        diagnostic("FIND PHONE triggered by watch (D1 0A)")
+        mainHandler.post {
+            try {
+                stopFindPhoneAlert()
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                activeRingtone = RingtoneManager.getRingtone(context, uri)?.also { it.play() }
+
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator?.vibrate(VibrationEffect.createOneShot(1500, VibrationEffect.DEFAULT_AMPLITUDE))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator?.vibrate(1500)
+                }
+                mainHandler.postDelayed({ stopFindPhoneAlert() }, 8000L)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to play Find Phone alert", e)
+            }
+        }
+    }
+
+    private fun stopFindPhoneAlert() {
+        try {
+            activeRingtone?.stop()
+            activeRingtone = null
+        } catch (_: Exception) {
+        }
     }
 
     /**
