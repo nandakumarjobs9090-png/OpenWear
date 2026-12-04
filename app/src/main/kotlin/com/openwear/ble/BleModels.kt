@@ -97,7 +97,8 @@ object DizoUuids {
  */
 data class DailyStepsSync(
     val date: String, // "yyyy-MM-dd"
-    val totalSteps: Int
+    val totalSteps: Int,
+    val isFullHistory: Boolean = false
 )
 
 /**
@@ -114,4 +115,20 @@ data class SleepSessionSync(
     val awakeMs: Long,
     val score: Int,
     val efficiency: Float
+)
+
+/**
+ * Timestamped heart-rate sample decoded from 0xF7 10-minute history or 0xF7 03 auto push.
+ */
+data class HrHistorySample(
+    val timestamp: Long,
+    val bpm: Int
+)
+
+/**
+ * Timestamped SpO2 sample decoded from 0x34 0xFA 10-minute history.
+ */
+data class Spo2HistorySample(
+    val timestamp: Long,
+    val percent: Int
 )

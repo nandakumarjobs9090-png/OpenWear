@@ -2,6 +2,8 @@ package com.openwear.ble
 
 import android.bluetooth.*
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.openwear.data.repository.SettingsRepository
 import com.openwear.data.repository.WeatherData
@@ -73,13 +75,39 @@ class BleManager @Inject constructor(
     private val _sleepSessionFlow = MutableSharedFlow<SleepSessionSync>(replay = 5, extraBufferCapacity = 32)
     val sleepSessionFlow: SharedFlow<SleepSessionSync> = _sleepSessionFlow.asSharedFlow()
 
+    private val _hrHistoryFlow = MutableSharedFlow<List<HrHistorySample>>(replay = 2, extraBufferCapacity = 64)
+    val hrHistoryFlow: SharedFlow<List<HrHistorySample>> = _hrHistoryFlow.asSharedFlow()
+
+    private val _spo2HistoryFlow = MutableSharedFlow<List<Spo2HistorySample>>(replay = 2, extraBufferCapacity = 64)
+    val spo2HistoryFlow: SharedFlow<List<Spo2HistorySample>> = _spo2HistoryFlow.asSharedFlow()
+
     // Per-date hourly steps map so 0xB1/0xB2 hourly records aggregate into daily totals.
     private val hourlyStepsByDate = mutableMapOf<String, MutableMap<Int, Int>>()
     @Volatile private var pendingSleepDate: String? = null
     @Volatile private var lastWeather: WeatherData? = null
 
-    private val writeQueue = ArrayDeque<Triple<String, String, ByteArray>>()
-    @Volatile private var isWriting = false
+    private sealed class BleGattOp(val serviceUuid: String, val charUuid: String) {
+        class Read(serviceUuid: String, charUuid: String) : BleGattOp(serviceUuid, charUuid)
+        class Write(
+            serviceUuid: String,
+            charUuid: String,
+            val data: ByteArray,
+            val streamEndCheck: ((ByteArray) -> Boolean)? = null
+        ) : BleGattOp(serviceUuid, charUuid)
+    }
+
+    private val gattQueue = ArrayDeque<BleGattOp>()
+    @Volatile private var activeOp: BleGattOp? = null
+    @Volatile private var waitingForStreamEnd = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val streamTimeoutRunnable = Runnable {
+        if (waitingForStreamEnd) {
+            Log.w(TAG, "Stream end timeout; advancing GATT queue")
+            waitingForStreamEnd = false
+            activeOp = null
+            bluetoothGatt?.let { drainGattQueue(it) }
+        }
+    }
 
     private val gattCallback = object : BluetoothGattCallback() {
 
@@ -96,8 +124,7 @@ class BleManager @Inject constructor(
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     diagnostic("GATT DISCONNECTED; status=$status")
                     Log.d(TAG, "GATT disconnected (status=$status)")
-                    writeQueue.clear()
-                    isWriting = false
+                    clearGattQueue()
                     _connectionState.value = BleConnectionState.Disconnected
                     bluetoothGatt = null
                 }
@@ -139,9 +166,13 @@ class BleManager @Inject constructor(
             value: ByteArray,
             status: Int
         ) {
+            val sUuid = characteristic.service.uuid.toString().lowercase()
+            val cUuid = characteristic.uuid.toString().lowercase()
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                handlePacket(characteristic.service.uuid.toString().lowercase(), characteristic.uuid.toString().lowercase(), value)
+                handleReadResult(sUuid, cUuid, value)
             }
+            activeOp = null
+            drainGattQueue(gatt)
         }
 
         @Deprecated("Used for API < 33")
@@ -150,11 +181,17 @@ class BleManager @Inject constructor(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            val sUuid = characteristic.service.uuid.toString().lowercase()
+            val cUuid = characteristic.uuid.toString().lowercase()
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 @Suppress("DEPRECATION")
-                val value = characteristic.value ?: return
-                handlePacket(characteristic.service.uuid.toString().lowercase(), characteristic.uuid.toString().lowercase(), value)
+                val value = characteristic.value
+                if (value != null) {
+                    handleReadResult(sUuid, cUuid, value)
+                }
             }
+            activeOp = null
+            drainGattQueue(gatt)
         }
 
         override fun onCharacteristicWrite(
@@ -162,8 +199,15 @@ class BleManager @Inject constructor(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            isWriting = false
-            drainWriteQueue(gatt)
+            val op = activeOp as? BleGattOp.Write
+            if (op?.streamEndCheck != null && status == BluetoothGatt.GATT_SUCCESS) {
+                waitingForStreamEnd = true
+                mainHandler.removeCallbacks(streamTimeoutRunnable)
+                mainHandler.postDelayed(streamTimeoutRunnable, 4000L)
+            } else {
+                activeOp = null
+                drainGattQueue(gatt)
+            }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
@@ -195,8 +239,7 @@ class BleManager @Inject constructor(
         bluetoothGatt?.close()
         notificationIndex = 0
         notificationQueue.clear()
-        writeQueue.clear()
-        isWriting = false
+        clearGattQueue()
         hourlyStepsByDate.clear()
         pendingSleepDate = null
         bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
@@ -214,8 +257,7 @@ class BleManager @Inject constructor(
 
     fun disconnect() {
         Log.d(TAG, "Disconnecting")
-        writeQueue.clear()
-        isWriting = false
+        clearGattQueue()
         bluetoothGatt?.disconnect()
         bluetoothGatt?.close()
         bluetoothGatt = null
@@ -371,18 +413,27 @@ class BleManager @Inject constructor(
     }
 
     private fun runTalkGoInitialSync(gatt: BluetoothGatt) {
+        // Phase 1 capability probe: feature bitmap (33F1), max packet len (34F1), battery (2A19)
+        enqueueRead(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE)
+        enqueueRead(DizoUuids.SERVICE_TALKGO_DATA, DizoUuids.CHAR_TALKGO_DATA_WRITE)
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_BATTERY))
+                ?.getCharacteristic(UUID.fromString(DizoUuids.CHAR_BATTERY_LEVEL)) != null
+        ) {
+            enqueueRead(DizoUuids.SERVICE_BATTERY, DizoUuids.CHAR_BATTERY_LEVEL)
+        }
+
+        // Probe firmware version (A1), dial/screen config (26 01), and watch menu pages (F9 AA)
+        enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xA1.toByte()))
+        enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0x26, 0x01))
+        enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xF9.toByte(), 0xAA.toByte()))
+
+        // Sync time, units, profile, battery, and history
         syncTime(gatt)
         syncUnitsAndClock()
         syncUserInfo()
         enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xA2.toByte()))
         requestSync()
         lastWeather?.let { syncWeather(it) }
-
-        val batteryChar = gatt.getService(UUID.fromString(DizoUuids.SERVICE_BATTERY))
-            ?.getCharacteristic(UUID.fromString(DizoUuids.CHAR_BATTERY_LEVEL))
-        if (batteryChar != null) {
-            gatt.readCharacteristic(batteryChar)
-        }
     }
 
     /**
@@ -391,6 +442,19 @@ class BleManager @Inject constructor(
     private fun decodeTalkGoRealtime(data: ByteArray) {
         val op = data[0].toInt() and 0xFF
         when (op) {
+            0xA1 -> {
+                val start = if (data.size > 2 && (data[1].toInt() and 0xFF) == 0x01) 2 else 1
+                val ver = data.copyOfRange(start, data.size).toString(Charsets.US_ASCII)
+                diagnostic("FW VERSION: $ver")
+            }
+            0x26 -> {
+                val hex = data.joinToString(" ") { "%02X".format(it) }
+                diagnostic("DIAL CONFIG (0x26): $hex")
+            }
+            0xF9 -> {
+                val hex = data.joinToString(" ") { "%02X".format(it) }
+                diagnostic("WATCH PAGES (0xF9): $hex")
+            }
             0xE5 -> {
                 // Live HR stream: E5 11 00 <bpm>
                 if (data.size == 4 && (data[1].toInt() and 0xFF) == 0x11 && (data[2].toInt() and 0xFF) == 0x00) {
@@ -404,12 +468,59 @@ class BleManager @Inject constructor(
                 }
             }
             0xF7 -> {
-                // Auto HR sample: F7 03 yyyy MM dd HH bin <bpm>
-                if (data.size >= 9 && (data[1].toInt() and 0xFF) == 0x03) {
-                    val bpm = data[8].toInt() and 0xFF
-                    if (bpm in 30..220) {
-                        _heartRate.value = bpm
-                        Log.d(TAG, "Talk Go auto HR sample: $bpm bpm")
+                val sub = if (data.size >= 2) (data[1].toInt() and 0xFF) else -1
+                when {
+                    sub == 0x03 && data.size >= 9 -> {
+                        // Auto HR sample: F7 03 yyyy MM dd HH bin <bpm>
+                        val year = ((data[2].toInt() and 0xFF) shl 8) or (data[3].toInt() and 0xFF)
+                        val month = data[4].toInt() and 0xFF
+                        val day = data[5].toInt() and 0xFF
+                        val hour = (data[6].toInt() and 0xFF) % 24
+                        val binOrMin = data[7].toInt() and 0xFF
+                        val bpm = data[8].toInt() and 0xFF
+                        if (bpm in 30..220) {
+                            _heartRate.value = bpm
+                            if (year in 2020..2099 && month in 1..12 && day in 1..31) {
+                                val cal = Calendar.getInstance().apply {
+                                    set(year, month - 1, day, hour, if (binOrMin <= 5) binOrMin * 10 else binOrMin % 60, 0)
+                                    set(Calendar.MILLISECOND, 0)
+                                }
+                                _hrHistoryFlow.tryEmit(listOf(HrHistorySample(cal.timeInMillis, bpm)))
+                            }
+                            Log.d(TAG, "Talk Go auto HR sample: $bpm bpm")
+                        }
+                    }
+                    sub == 0x04 && data.size >= 11 -> {
+                        val maxHr = data[8].toInt() and 0xFF
+                        val minHr = data[9].toInt() and 0xFF
+                        val avgHr = data[10].toInt() and 0xFF
+                        diagnostic("DAILY HR SUMMARY (F7 04): min=$minHr max=$maxHr avg=$avgHr")
+                    }
+                    data.size == 18 && sub != 0xFD -> {
+                        // 24h HR history record: F7 yyyy(BE) MM dd HH <12 x 10-min bins>
+                        val year = ((data[1].toInt() and 0xFF) shl 8) or (data[2].toInt() and 0xFF)
+                        val month = data[3].toInt() and 0xFF
+                        val day = data[4].toInt() and 0xFF
+                        val hour = (data[5].toInt() and 0xFF) % 24
+                        if (year in 2020..2099 && month in 1..12 && day in 1..31) {
+                            val endCal = Calendar.getInstance().apply {
+                                set(year, month - 1, day, hour, 0, 0)
+                                set(Calendar.MILLISECOND, 0)
+                            }
+                            val samples = mutableListOf<HrHistorySample>()
+                            var tMs = endCal.timeInMillis - 110 * 60_000L
+                            for (i in 6..17) {
+                                val v = data[i].toInt() and 0xFF
+                                if (v in 30..220) {
+                                    samples.add(HrHistorySample(tMs, v))
+                                }
+                                tMs += 10 * 60_000L
+                            }
+                            if (samples.isNotEmpty()) {
+                                _hrHistoryFlow.tryEmit(samples)
+                                Log.d(TAG, "Talk Go 24h HR bins decoded: ${samples.size} samples ending $year-$month-$day $hour:00")
+                            }
+                        }
                     }
                 }
             }
@@ -427,7 +538,6 @@ class BleManager @Inject constructor(
                         val dayMap = synchronized(hourlyStepsByDate) {
                             val map = hourlyStepsByDate.getOrPut(dateStr) { mutableMapOf() }
                             val prev = map[hour] ?: 0
-                            // Guard against midnight/hour-rollover zero-push overwriting an existing hour total
                             if (op == 0xB2 || hourSteps >= prev) {
                                 map[hour] = hourSteps
                             }
@@ -435,12 +545,14 @@ class BleManager @Inject constructor(
                         }
                         val dailyTotal = dayMap.values.sum()
                         val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-                        if (dateStr == todayStr) {
+                        if (dateStr == todayStr && (op == 0xB2 || dailyTotal >= (_steps.value ?: 0))) {
                             _steps.value = dailyTotal
                             _calories.value = settings.computeCalories(dailyTotal)
                             _distanceMeters.value = settings.computeDistanceMeters(dailyTotal)
                         }
-                        _dailyStepsFlow.tryEmit(DailyStepsSync(date = dateStr, totalSteps = dailyTotal))
+                        _dailyStepsFlow.tryEmit(
+                            DailyStepsSync(date = dateStr, totalSteps = dailyTotal, isFullHistory = (op == 0xB2))
+                        )
                         Log.d(TAG, "Talk Go steps [${if (op == 0xB1) "RT" else "HIST"}] $dateStr h=$hour hourSteps=$hourSteps dailyTotal=$dailyTotal")
                     }
                 }
@@ -469,8 +581,35 @@ class BleManager @Inject constructor(
                 }
             }
             0x34 -> {
-                // SpO2: 34 00 00 <spo2> or 34 11 00 <spo2>
-                if (data.size >= 4 && (data[2].toInt() and 0xFF) == 0x00) {
+                val sub = if (data.size >= 2) (data[1].toInt() and 0xFF) else -1
+                if (sub == 0xFA && data.size == 20) {
+                    // 24h SpO2 history: 34 FA yyyy(BE) MM dd HH mm <12 x 10-min bins>
+                    val year = ((data[2].toInt() and 0xFF) shl 8) or (data[3].toInt() and 0xFF)
+                    val month = data[4].toInt() and 0xFF
+                    val day = data[5].toInt() and 0xFF
+                    val hour = (data[6].toInt() and 0xFF) % 24
+                    val minute = (data[7].toInt() and 0xFF) % 60
+                    if (year in 2020..2099 && month in 1..12 && day in 1..31) {
+                        val endCal = Calendar.getInstance().apply {
+                            set(year, month - 1, day, hour, minute, 0)
+                            set(Calendar.MILLISECOND, 0)
+                        }
+                        val samples = mutableListOf<Spo2HistorySample>()
+                        var tMs = endCal.timeInMillis - 110 * 60_000L
+                        for (i in 8..19) {
+                            val v = data[i].toInt() and 0xFF
+                            if (v in 70..100) {
+                                samples.add(Spo2HistorySample(tMs, v))
+                            }
+                            tMs += 10 * 60_000L
+                        }
+                        if (samples.isNotEmpty()) {
+                            _spo2HistoryFlow.tryEmit(samples)
+                            Log.d(TAG, "Talk Go 24h SpO2 bins decoded: ${samples.size} samples")
+                        }
+                    }
+                } else if (data.size >= 4 && (data[2].toInt() and 0xFF) == 0x00) {
+                    // Spot SpO2: 34 00 00 <spo2> or 34 11 00 <spo2>
                     val spo2 = data[3].toInt() and 0xFF
                     if (spo2 in 70..100) {
                         _spO2.value = spo2
@@ -481,6 +620,15 @@ class BleManager @Inject constructor(
             else -> {
                 Log.d(TAG, "Talk Go 33F2 packet: ${data.joinToString(" ") { "%02X".format(it) }}")
             }
+        }
+
+        // Check if this packet completes an active historical stream fetch
+        val opWrite = activeOp as? BleGattOp.Write
+        if (waitingForStreamEnd && opWrite?.streamEndCheck?.invoke(data) == true) {
+            waitingForStreamEnd = false
+            mainHandler.removeCallbacks(streamTimeoutRunnable)
+            activeOp = null
+            bluetoothGatt?.let { drainGattQueue(it) }
         }
     }
 
@@ -651,45 +799,102 @@ class BleManager @Inject constructor(
         // Protocol being decoded — expand as more packets are captured
     }
 
-    private fun enqueueWrite(serviceUuid: String, charUuid: String, data: ByteArray) {
-        synchronized(writeQueue) {
-            writeQueue.addLast(Triple(serviceUuid, charUuid, data))
+    private fun clearGattQueue() {
+        mainHandler.removeCallbacks(streamTimeoutRunnable)
+        synchronized(gattQueue) {
+            gattQueue.clear()
         }
-        bluetoothGatt?.let { drainWriteQueue(it) }
+        activeOp = null
+        waitingForStreamEnd = false
     }
 
-    private fun drainWriteQueue(gatt: BluetoothGatt) {
-        val next = synchronized(writeQueue) {
-            if (isWriting || writeQueue.isEmpty()) return
-            isWriting = true
-            writeQueue.removeFirst()
+    private fun enqueueRead(serviceUuid: String, charUuid: String) {
+        synchronized(gattQueue) {
+            gattQueue.addLast(BleGattOp.Read(serviceUuid, charUuid))
         }
-        val (serviceUuid, charUuid, data) = next
+        bluetoothGatt?.let { drainGattQueue(it) }
+    }
+
+    private fun enqueueWrite(
+        serviceUuid: String,
+        charUuid: String,
+        data: ByteArray,
+        streamEndCheck: ((ByteArray) -> Boolean)? = null
+    ) {
+        synchronized(gattQueue) {
+            gattQueue.addLast(BleGattOp.Write(serviceUuid, charUuid, data, streamEndCheck))
+        }
+        bluetoothGatt?.let { drainGattQueue(it) }
+    }
+
+    private fun drainGattQueue(gatt: BluetoothGatt) {
+        val next = synchronized(gattQueue) {
+            if (activeOp != null || gattQueue.isEmpty()) return
+            val op = gattQueue.removeFirst()
+            activeOp = op
+            op
+        }
         val characteristic = gatt
-            .getService(UUID.fromString(serviceUuid))
-            ?.getCharacteristic(UUID.fromString(charUuid))
+            .getService(UUID.fromString(next.serviceUuid))
+            ?.getCharacteristic(UUID.fromString(next.charUuid))
         if (characteristic == null) {
-            isWriting = false
-            drainWriteQueue(gatt)
+            activeOp = null
+            drainGattQueue(gatt)
             return
         }
 
-        val started = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeCharacteristic(
-                characteristic,
-                data,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            ) == BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            characteristic.value = data
-            @Suppress("DEPRECATION")
-            gatt.writeCharacteristic(characteristic)
+        val started = when (next) {
+            is BleGattOp.Read -> gatt.readCharacteristic(characteristic)
+            is BleGattOp.Write -> {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeCharacteristic(
+                        characteristic,
+                        next.data,
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    ) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    characteristic.value = next.data
+                    @Suppress("DEPRECATION")
+                    gatt.writeCharacteristic(characteristic)
+                }
+            }
         }
         if (!started) {
-            Log.w(TAG, "writeCharacteristic failed to start for $charUuid opcode=0x${"%02X".format(data.firstOrNull() ?: 0)}")
-            isWriting = false
-            drainWriteQueue(gatt)
+            Log.w(TAG, "GATT op failed to start for ${next.charUuid}")
+            activeOp = null
+            drainGattQueue(gatt)
+        }
+    }
+
+    private fun handleReadResult(serviceUuid: String, charUuid: String, data: ByteArray) {
+        val hex = data.joinToString(" ") { "%02X".format(it) }
+        when (charUuid) {
+            DizoUuids.CHAR_TALKGO_CMD_WRITE.lowercase() -> {
+                if (data.size == 20) {
+                    val fl7 = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
+                    val words = mutableMapOf(7 to fl7)
+                    val names = listOf(6, 5, 4, 3, 2, 1)
+                    for (i in names.indices) {
+                        val o = 2 + 3 * i
+                        words[names[i]] = ((data[o].toInt() and 0xFF) shl 16) or
+                            ((data[o + 1].toInt() and 0xFF) shl 8) or
+                            (data[o + 2].toInt() and 0xFF)
+                    }
+                    val syncTs = ((words[4] ?: 0) and 8192) != 0
+                    val sleepV2 = ((words[4] ?: 0) and 262144) != 0
+                    val sportSync = ((words[5] ?: 0) and 2) != 0
+                    val pwd = ((words[1] ?: 0) and 1) != 0
+                    diagnostic("FEATURE BITMAP (33F1): FL1=0x${"%06X".format(words[1])} FL4=0x${"%06X".format(words[4])} FL5=0x${"%06X".format(words[5])} FL6=0x${"%06X".format(words[6])} sync_ts=$syncTs sleep_v2=$sleepV2 sport_sync=$sportSync pwd=$pwd raw=$hex")
+                } else {
+                    diagnostic("READ 33F1 (${data.size}B): $hex")
+                }
+            }
+            DizoUuids.CHAR_TALKGO_DATA_WRITE.lowercase() -> {
+                val maxLen = if (data.size >= 2) (((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)) else 0
+                diagnostic("DATA CHANNEL (34F1): maxPacketLen=$maxLen raw=$hex")
+            }
+            else -> handlePacket(serviceUuid, charUuid, data)
         }
     }
 
@@ -792,6 +997,7 @@ class BleManager @Inject constructor(
             condTomorrow, 0x00, lowTomorrow, highTomorrow
         )
         Log.d(TAG, "Talk Go pushing weather (0xCA): cur=${weather.temperatureCelsius}C code=$condToday")
+        diagnostic("WEATHER PUSH (0xCA): cur=${weather.temperatureCelsius}C low=${weather.tempMinToday}C high=${weather.tempMaxToday}C code=$condToday")
         enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, cmd)
     }
 
@@ -817,9 +1023,30 @@ class BleManager @Inject constructor(
     fun requestSync() {
         val gatt = bluetoothGatt ?: return
         if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) != null) {
-            Log.d(TAG, "Talk Go requesting steps (B2 FA) and sleep (31 01) sync")
-            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xB2.toByte(), 0xFA.toByte()))
-            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0x31, 0x01))
+            Log.d(TAG, "Talk Go requesting steps (B2 FA), sleep (31 01), 24h HR (F7 FA), 24h SpO2 (34 FA)")
+            enqueueWrite(
+                DizoUuids.SERVICE_TALKGO_REALTIME,
+                DizoUuids.CHAR_TALKGO_CMD_WRITE,
+                byteArrayOf(0xB2.toByte(), 0xFA.toByte())
+            ) { pkt -> pkt.size >= 2 && (pkt[0].toInt() and 0xFF) == 0xB2 && (pkt[1].toInt() and 0xFF) == 0xFD }
+
+            enqueueWrite(
+                DizoUuids.SERVICE_TALKGO_REALTIME,
+                DizoUuids.CHAR_TALKGO_CMD_WRITE,
+                byteArrayOf(0x31, 0x01)
+            ) { pkt -> pkt.size >= 2 && (pkt[0].toInt() and 0xFF) == 0x31 && (pkt[1].toInt() and 0xFF) == 0x02 }
+
+            enqueueWrite(
+                DizoUuids.SERVICE_TALKGO_REALTIME,
+                DizoUuids.CHAR_TALKGO_CMD_WRITE,
+                byteArrayOf(0xF7.toByte(), 0xFA.toByte(), 0, 0, 0, 0, 0, 0)
+            ) { pkt -> pkt.size >= 2 && (pkt[0].toInt() and 0xFF) == 0xF7 && (pkt[1].toInt() and 0xFF) == 0xFD }
+
+            enqueueWrite(
+                DizoUuids.SERVICE_TALKGO_REALTIME,
+                DizoUuids.CHAR_TALKGO_CMD_WRITE,
+                byteArrayOf(0x34, 0xFA.toByte())
+            ) { pkt -> pkt.size >= 2 && (pkt[0].toInt() and 0xFF) == 0x34 && (pkt[1].toInt() and 0xFF) == 0xFD }
         } else {
             writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x01))
             writeCommand(DizoUuids.SERVICE_PRIMARY, DizoUuids.CHAR_FF02_WRITE, byteArrayOf(0x03, 0x02))

@@ -33,6 +33,15 @@ interface HealthDao {
     @Query("SELECT * FROM steps WHERE date = :date LIMIT 1")
     fun getStepsForDate(date: String): Flow<StepsEntity?>
 
+    @Query("SELECT * FROM steps WHERE date = :date LIMIT 1")
+    suspend fun getStepsForDateSync(date: String): StepsEntity?
+
+    @Query("DELETE FROM heart_rate WHERE timestamp = :timestamp")
+    suspend fun deleteHeartRateAt(timestamp: Long)
+
+    @Query("DELETE FROM spo2 WHERE timestamp = :timestamp")
+    suspend fun deleteSpO2At(timestamp: Long)
+
     @Query("SELECT * FROM steps ORDER BY date DESC LIMIT :days")
     fun getRecentDays(days: Int = 7): Flow<List<StepsEntity>>
 

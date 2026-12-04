@@ -47,10 +47,6 @@ class HealthRepository @Inject constructor(
         scope.launch {
             bleManager.connectionState.collect { state ->
                 if (state is BleConnectionState.Connected) {
-                    val today = dateFormat.format(Date())
-                    dao.deleteTodaySteps(today)
-                    dao.deleteTodayHeartRates(today)
-                    dao.deleteTodaySpO2(today)
                     generateMockHistoryIfEmpty()
                 }
             }
@@ -117,17 +113,47 @@ class HealthRepository @Inject constructor(
         }
         scope.launch {
             bleManager.dailyStepsFlow.collect { sync ->
-                val calories = settings.computeCalories(sync.totalSteps)
-                val distanceM = settings.computeDistanceMeters(sync.totalSteps)
-                dao.deleteTodaySteps(sync.date)
-                dao.insertSteps(
-                    StepsEntity(
-                        date = sync.date,
-                        count = sync.totalSteps,
-                        calories = calories,
-                        distanceMeters = distanceM
+                val existing = dao.getStepsForDateSync(sync.date)?.count ?: 0
+                if (sync.isFullHistory || sync.totalSteps >= existing) {
+                    val calories = settings.computeCalories(sync.totalSteps)
+                    val distanceM = settings.computeDistanceMeters(sync.totalSteps)
+                    dao.deleteTodaySteps(sync.date)
+                    dao.insertSteps(
+                        StepsEntity(
+                            date = sync.date,
+                            count = sync.totalSteps,
+                            calories = calories,
+                            distanceMeters = distanceM
+                        )
                     )
-                )
+                }
+            }
+        }
+        scope.launch {
+            bleManager.hrHistoryFlow.collect { samples ->
+                samples.forEach { sample ->
+                    dao.deleteHeartRateAt(sample.timestamp)
+                    dao.insertHeartRate(
+                        HeartRateEntity(
+                            timestamp = sample.timestamp,
+                            bpm = sample.bpm,
+                            source = "historical"
+                        )
+                    )
+                }
+            }
+        }
+        scope.launch {
+            bleManager.spo2HistoryFlow.collect { samples ->
+                samples.forEach { sample ->
+                    dao.deleteSpO2At(sample.timestamp)
+                    dao.insertSpO2(
+                        SpO2Entity(
+                            timestamp = sample.timestamp,
+                            percent = sample.percent
+                        )
+                    )
+                }
             }
         }
         scope.launch {
