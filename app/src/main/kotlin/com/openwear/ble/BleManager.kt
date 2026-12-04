@@ -489,7 +489,10 @@ class BleManager @Inject constructor(
                                 }
                             }
                             _dialUploadProgress.value = 0f
-                            _dialUploadStatus.value = "Upload rejected by watch (code 0x${"%02X".format(code)})"
+                            _dialUploadStatus.value = when (code) {
+                                0x02 -> "Upload rejected: file too large/invalid (0x02)"
+                                else -> "Upload rejected by watch (code 0x${"%02X".format(code)})"
+                            }
                             diagnostic("DIAL UPLOAD FAILED: code 0x${"%02X".format(code)}")
                         }
                     }
@@ -1239,6 +1242,11 @@ class BleManager @Inject constructor(
         }
         if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) {
             _dialUploadStatus.value = "Talk Go dial service not found"
+            return
+        }
+        if (data.size > 1_048_576) {
+            _dialUploadStatus.value = "Watch face too large (${data.size / 1024} KB > 1024 KB max)"
+            diagnostic("DIAL UPLOAD ABORTED: ${data.size} bytes exceeds 1048576 byte limit")
             return
         }
 

@@ -204,23 +204,36 @@ object WatchFaceBuilder {
 
     fun buildAnimatedDial(frames: List<Bitmap>, frameDelayMs: Int = 150, accentColor: Int = Color.WHITE): ByteArray {
         val safeFrames = frames.take(10).ifEmpty { listOf(renderPresetFrame(WatchFaceStyle.NEON_PULSE, 0, accentColor)) }
+        val hands = buildAnalogHands(accentColor)
+        val overheadBytes = 320 + hands.sumOf { it.data.size }
+        val maxTotalBytes = 980_000 // Watch 26 01 reports 0x00100000 (1,048,576 B) max dial size
+
         val blob = ByteArrayOutputStream()
         var firstRle = ByteArray(0)
-        safeFrames.forEachIndexed { idx, bmp ->
-            val scaled = centerCrop360(bmp)
+        var keptFrames = 0
+        for (idx in safeFrames.indices) {
+            val scaled = centerCrop360(safeFrames[idx])
             drawDialTicks(scaled, accentColor)
             val argb = IntArray(SCREEN * SCREEN)
             scaled.getPixels(argb, 0, SCREEN, 0, 0, SCREEN, SCREEN)
             val rle = rleCompressFrame(packRgb565(argb, SCREEN, SCREEN), SCREEN, SCREEN)
-            if (idx == 0) firstRle = rle
-            blob.write(rle)
+            if (idx == 0) {
+                firstRle = rle
+                blob.write(rle)
+                keptFrames = 1
+            } else {
+                val projected = overheadBytes + firstRle.size + blob.size() + rle.size
+                if (projected > maxTotalBytes) break
+                blob.write(rle)
+                keptFrames++
+            }
         }
         val animBytes = blob.toByteArray()
         val elems = mutableListOf(
             Element(TYPE_BACKGROUND, SCREEN, SCREEN, 0, 0, firstRle, animCnt = 1, animTimeMs = 0),
-            Element(TYPE_AOD, SCREEN, SCREEN, 0, 0, animBytes, animCnt = safeFrames.size, animTimeMs = frameDelayMs)
+            Element(TYPE_AOD, SCREEN, SCREEN, 0, 0, animBytes, animCnt = keptFrames, animTimeMs = frameDelayMs)
         )
-        elems.addAll(buildAnalogHands(accentColor))
+        elems.addAll(hands)
         return assemble(SCREEN, SCREEN, elems)
     }
 
