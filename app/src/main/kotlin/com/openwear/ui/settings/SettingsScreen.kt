@@ -16,6 +16,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.openwear.BuildConfig
+import com.openwear.data.repository.UpdateState
 import com.openwear.ui.components.StatCard
 import com.openwear.ui.theme.*
 import com.openwear.viewmodel.SettingsViewModel
@@ -46,6 +48,7 @@ fun SettingsScreen(
     val alarmEnabled by viewModel.alarmEnabled.collectAsState()
     val alarmHour by viewModel.alarmHour.collectAsState()
     val alarmMinute by viewModel.alarmMinute.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
 
     LazyColumn(
         modifier = Modifier
@@ -243,19 +246,95 @@ fun SettingsScreen(
             }
         }
 
-        // App Info
+        // App Info & Self-Update
         item {
-            SettingsSection(title = "About OpenWear", icon = Icons.Default.Info, tint = PurplePrimary) {
-                InfoRow("Version", "1.0.0-alpha")
-                InfoRow("Watch Driver", "DIZO Watch R")
-                InfoRow("Protocol", "BLE GATT (Vendor FEA1)")
-                InfoRow("License", "Apache 2.0")
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Open-source companion app for abandoned smartwatches.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            SettingsSection(title = "About & Updates", icon = Icons.Default.SystemUpdate, tint = PurplePrimary) {
+                InfoRow("Version", "1.0.0-alpha (Build #${BuildConfig.BUILD_NUMBER} · ${BuildConfig.GIT_SHA})")
+                InfoRow("Watch Driver", "DIZO Watch R Talk Go")
+                InfoRow("Protocol", "BLE GATT (55FF / 56FF)")
+                Spacer(Modifier.height(10.dp))
+
+                when (val st = updateState) {
+                    is UpdateState.Idle -> {
+                        Button(
+                            onClick = viewModel::checkForUpdate,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = TealPrimary),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Check for Update")
+                        }
+                    }
+                    is UpdateState.Checking -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Checking GitHub for new build...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    is UpdateState.UpToDate -> {
+                        Text(
+                            "You're on the latest build.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TealPrimary
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = viewModel::checkForUpdate,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Check Again")
+                        }
+                    }
+                    is UpdateState.Available -> {
+                        Text(
+                            "New Build #${st.buildNumber} (${st.sha}) available:",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TealPrimary
+                        )
+                        Text(
+                            st.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                        Button(
+                            onClick = { viewModel.installUpdate(st.apkUrl) },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = TealPrimary),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Download & Install Update")
+                        }
+                    }
+                    is UpdateState.Downloading -> {
+                        Text("Downloading update... ${st.progress}%", style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { st.progress / 100f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    is UpdateState.Error -> {
+                        Text(
+                            st.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OrangePrimary
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = viewModel::checkForUpdate,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Retry Update Check")
+                        }
+                    }
+                }
             }
         }
     }

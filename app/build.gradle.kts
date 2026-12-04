@@ -17,6 +17,11 @@ android {
         versionCode = 1
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val gitSha = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
+        val buildNum = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+        buildConfigField("String", "GIT_SHA", "\"$gitSha\"")
+        buildConfigField("int", "BUILD_NUMBER", "$buildNum")
     }
 
     buildTypes {
@@ -40,6 +45,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

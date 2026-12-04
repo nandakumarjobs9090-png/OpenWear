@@ -1,4 +1,3 @@
-
 name: Build OpenWear APK
 
 on:
@@ -7,7 +6,7 @@ on:
     branches: [main, master]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -22,6 +21,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+
+      - name: Cache Android debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android
+          key: android-debug-keystore-v1
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -40,9 +45,35 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --no-daemon clean assembleDebug
 
+      - name: Generate version metadata
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          COMMIT_MSG=$(git log -1 --pretty=%s | python3 -c "import json,sys; print(json.dumps(sys.stdin.read().strip()))")
+          cat <<EOF > version.json
+          {
+            "buildNumber": ${GITHUB_RUN_NUMBER},
+            "sha": "${SHORT_SHA}",
+            "message": ${COMMIT_MSG},
+            "apkUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/latest-dev/app-debug.apk"
+          }
+          EOF
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: OpenWear-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Publish latest-dev Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-dev
+          name: "OpenWear Dev Build #${{ github.run_number }}"
+          body: "Automated build for commit `${{ github.sha }}`"
+          prerelease: true
+          make_latest: true
+          files: |
+            app/build/outputs/apk/debug/app-debug.apk
+            version.json

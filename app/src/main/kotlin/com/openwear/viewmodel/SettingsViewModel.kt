@@ -1,17 +1,32 @@
 package com.openwear.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.openwear.ble.BleManager
+import com.openwear.data.repository.AppUpdater
 import com.openwear.data.repository.SettingsRepository
+import com.openwear.data.repository.UpdateState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val settings: SettingsRepository,
-    private val bleManager: BleManager
+    private val bleManager: BleManager,
+    private val appUpdater: AppUpdater
 ) : ViewModel() {
+
+    val updateState: StateFlow<UpdateState> = appUpdater.state
+
+    fun checkForUpdate() {
+        viewModelScope.launch { appUpdater.checkForUpdate() }
+    }
+
+    fun installUpdate(apkUrl: String) {
+        viewModelScope.launch { appUpdater.downloadAndInstall(apkUrl) }
+    }
 
     val stepsGoal: StateFlow<Int> = settings.stepsGoal
     val heightCm: StateFlow<Int> = settings.heightCm
