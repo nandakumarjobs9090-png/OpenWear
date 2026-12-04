@@ -87,6 +87,12 @@ class BleManager @Inject constructor(
     private val _spo2HistoryFlow = MutableSharedFlow<List<Spo2HistorySample>>(replay = 2, extraBufferCapacity = 64)
     val spo2HistoryFlow: SharedFlow<List<Spo2HistorySample>> = _spo2HistoryFlow.asSharedFlow()
 
+    private val _workoutRealtime = MutableStateFlow<WorkoutRealtimeSync?>(null)
+    val workoutRealtime: StateFlow<WorkoutRealtimeSync?> = _workoutRealtime.asStateFlow()
+
+    private val _isWorkoutActive = MutableStateFlow(false)
+    val isWorkoutActive: StateFlow<Boolean> = _isWorkoutActive.asStateFlow()
+
     // Per-date hourly steps map so 0xB1/0xB2 hourly records aggregate into daily totals.
     private val hourlyStepsByDate = mutableMapOf<String, MutableMap<Int, Int>>()
     @Volatile private var pendingSleepDate: String? = null
@@ -597,6 +603,29 @@ class BleManager @Inject constructor(
                     }
                 }
             }
+            0xFD -> {
+                // Workout realtime telemetry (14 bytes): FD <type> <hr> <cal16> <pace_m> <pace_s> <steps24> <cnt16> <km> <km_frac2>
+                if (data.size == 14) {
+                    val sportType = data[1].toInt() and 0xFF
+                    val hr = data[2].toInt() and 0xFF
+                    val calories = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
+                    val paceSec = (data[5].toInt() and 0xFF) * 60 + (data[6].toInt() and 0xFF)
+                    val steps = ((data[7].toInt() and 0xFF) shl 16) or
+                        ((data[8].toInt() and 0xFF) shl 8) or
+                        (data[9].toInt() and 0xFF)
+                    val distanceM = ((data[12].toInt() and 0xFF) + (data[13].toInt() and 0xFF) / 100f) * 1000f
+                    if (hr in 30..220) _heartRate.value = hr
+                    _workoutRealtime.value = WorkoutRealtimeSync(
+                        sportType = sportType,
+                        sportName = sportNameForType(sportType),
+                        hr = hr,
+                        calories = calories,
+                        paceSecPerKm = paceSec,
+                        steps = steps,
+                        distanceMeters = distanceM
+                    )
+                }
+            }
             0x34 -> {
                 val sub = if (data.size >= 2) (data[1].toInt() and 0xFF) else -1
                 if (sub == 0xFA && data.size == 20) {
@@ -1099,6 +1128,63 @@ class BleManager @Inject constructor(
             DizoUuids.CHAR_TALKGO_CMD_WRITE,
             byteArrayOf(0xAB.toByte(), 0x00, 0x00, 0x00, 0x01, 0x02, 0x07, 0x01)
         )
+    }
+
+    /** Start or stop on-demand heart-rate measurement (D6 01 + E5 11 / E5 00). */
+    fun setHrMeasurement(start: Boolean) {
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) return
+        if (start) {
+            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xD6.toByte(), 0x01))
+            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xE5.toByte(), 0x11))
+        } else {
+            enqueueWrite(DizoUuids.SERVICE_TALKGO_REALTIME, DizoUuids.CHAR_TALKGO_CMD_WRITE, byteArrayOf(0xE5.toByte(), 0x00))
+        }
+    }
+
+    /** Start or stop on-demand SpO2 measurement (34 11 / 34 00). */
+    fun setSpo2Measurement(start: Boolean) {
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) return
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0x34, if (start) 0x11 else 0x00)
+        )
+    }
+
+    /** Start a workout on the watch (FD 11 <sportType> 01). */
+    fun startWorkout(sportType: Int) {
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) return
+        _isWorkoutActive.value = true
+        _workoutRealtime.value = WorkoutRealtimeSync(sportType, sportNameForType(sportType), 0, 0, 0, 0, 0f)
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0xFD.toByte(), 0x11, sportType.toByte(), 0x01)
+        )
+    }
+
+    /** Stop the active workout on the watch (FD 00 <sportType> 01). */
+    fun stopWorkout(sportType: Int) {
+        _isWorkoutActive.value = false
+        val gatt = bluetoothGatt ?: return
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) return
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0xFD.toByte(), 0x00, sportType.toByte(), 0x01)
+        )
+    }
+
+    private fun sportNameForType(type: Int): String = when (type) {
+        0x01 -> "Outdoor Run"
+        0x02 -> "Cycling"
+        0x09 -> "Walking"
+        0x19 -> "Free Training"
+        0x23 -> "Outdoor Walk"
+        else -> "Workout #$type"
     }
 
     /**

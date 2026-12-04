@@ -14,6 +14,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.openwear.data.model.ExportFormat
 import com.openwear.data.model.HeartRateEntity
 import com.openwear.ui.components.*
 import com.openwear.ui.theme.*
@@ -73,6 +74,19 @@ fun HealthScreen(
             HealthStatusCard(
                 heartRate = uiState.liveHeartRate,
                 spO2 = uiState.liveSpO2
+            )
+        }
+
+        // On-demand measurements & Export
+        item {
+            HealthActionsCard(
+                isMeasuringHr = uiState.isMeasuringHr,
+                isMeasuringSpo2 = uiState.isMeasuringSpo2,
+                exportMessage = uiState.exportMessage,
+                onToggleHr = viewModel::toggleHrMeasurement,
+                onToggleSpo2 = viewModel::toggleSpo2Measurement,
+                onExportCsv = { viewModel.exportHealthData(ExportFormat.CSV) },
+                onExportJson = { viewModel.exportHealthData(ExportFormat.JSON) }
             )
         }
     }
@@ -295,5 +309,70 @@ private fun HealthStatusCard(heartRate: Int?, spO2: Int?) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+    }
+}
+
+@Composable
+private fun HealthActionsCard(
+    isMeasuringHr: Boolean,
+    isMeasuringSpo2: Boolean,
+    exportMessage: String?,
+    onToggleHr: () -> Unit,
+    onToggleSpo2: () -> Unit,
+    onExportCsv: () -> Unit,
+    onExportJson: () -> Unit
+) {
+    StatCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        SectionHeader(title = "Measure & Export")
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Button(
+                onClick = onToggleHr,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isMeasuringHr) OrangePrimary else CoralPrimary
+                ),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(if (isMeasuringHr) "Stop HR" else "Measure HR", style = MaterialTheme.typography.labelMedium)
+            }
+            Button(
+                onClick = onToggleSpo2,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isMeasuringSpo2) OrangePrimary else BluePrimary
+                ),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(if (isMeasuringSpo2) "Stop SpO2" else "Measure SpO2", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedButton(
+                onClick = onExportCsv,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Export CSV", style = MaterialTheme.typography.labelMedium)
+            }
+            OutlinedButton(
+                onClick = onExportJson,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Export JSON", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        exportMessage?.let { msg ->
+            Spacer(Modifier.height(8.dp))
+            Text(msg, style = MaterialTheme.typography.bodySmall, color = TealPrimary)
+        }
     }
 }

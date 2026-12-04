@@ -217,6 +217,70 @@ class HealthRepository @Inject constructor(
     // --- Workouts ---
     fun getRecentWorkouts(): Flow<List<WorkoutEntity>> = dao.getRecentWorkouts(20)
 
+    suspend fun saveWorkout(workout: WorkoutEntity) = withContext(Dispatchers.IO) {
+        dao.insertWorkout(workout)
+    }
+
+    suspend fun exportHealthData(context: android.content.Context, format: ExportFormat): java.io.File? = withContext(Dispatchers.IO) {
+        val steps = dao.getRecentDays(30).first()
+        val hrs = dao.getRecentHeartRates(500).first()
+        val sleeps = dao.getRecentSleep(30).first()
+        val workouts = dao.getRecentWorkouts(50).first()
+
+        val dir = java.io.File(context.getExternalFilesDir(null), "OpenWear/exports").apply { mkdirs() }
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+        when (format) {
+            ExportFormat.CSV -> {
+                val file = java.io.File(dir, "openwear_health_$ts.csv")
+                val sb = StringBuilder()
+                sb.appendLine("type,date_or_timestamp,value1,value2,value3")
+                steps.forEach { sb.appendLine("steps,${it.date},${it.count},${it.calories},${it.distanceMeters}") }
+                hrs.forEach { sb.appendLine("heart_rate,${it.timestamp},${it.bpm},${it.source},") }
+                sleeps.forEach { sb.appendLine("sleep,${it.date},${it.totalMs / 60000},${it.deepMs / 60000},${it.lightMs / 60000}") }
+                workouts.forEach { sb.appendLine("workout,${it.startTimestamp},${it.type},${it.steps},${it.calories}") }
+                file.writeText(sb.toString())
+                file
+            }
+            ExportFormat.JSON -> {
+                val file = java.io.File(dir, "openwear_health_$ts.json")
+                val root = org.json.JSONObject().apply {
+                    put("exported_at", ts)
+                    put("steps", org.json.JSONArray().apply {
+                        steps.forEach { s ->
+                            put(org.json.JSONObject().apply {
+                                put("date", s.date); put("steps", s.count); put("calories", s.calories); put("distance_m", s.distanceMeters)
+                            })
+                        }
+                    })
+                    put("heart_rate", org.json.JSONArray().apply {
+                        hrs.forEach { h ->
+                            put(org.json.JSONObject().apply {
+                                put("timestamp", h.timestamp); put("bpm", h.bpm); put("source", h.source)
+                            })
+                        }
+                    })
+                    put("sleep", org.json.JSONArray().apply {
+                        sleeps.forEach { sl ->
+                            put(org.json.JSONObject().apply {
+                                put("date", sl.date); put("total_min", sl.totalMs / 60000); put("deep_min", sl.deepMs / 60000); put("light_min", sl.lightMs / 60000); put("score", sl.score)
+                            })
+                        }
+                    })
+                    put("workouts", org.json.JSONArray().apply {
+                        workouts.forEach { w ->
+                            put(org.json.JSONObject().apply {
+                                put("type", w.type); put("start", w.startTimestamp); put("end", w.endTimestamp); put("steps", w.steps); put("calories", w.calories); put("avg_hr", w.avgHeartRate)
+                            })
+                        }
+                    })
+                }
+                file.writeText(root.toString(2))
+                file
+            }
+        }
+    }
+
     // --- Devices ---
     fun getAllDevices(): Flow<List<DeviceEntity>> = dao.getAllDevices()
 

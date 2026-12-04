@@ -75,6 +75,46 @@ fun ActivityScreen(
                 activeMinutes = uiState.activeMinutes
             )
         }
+
+        // Workouts control & history
+        item {
+            WorkoutControlCard(
+                isActive = uiState.isWorkoutActive,
+                realtime = uiState.workoutRealtime,
+                onStart = viewModel::startWorkout,
+                onStop = viewModel::stopWorkout
+            )
+        }
+
+        if (uiState.recentWorkouts.isNotEmpty()) {
+            item {
+                Column(modifier = Modifier.padding(horizontal = 20.dp)) {
+                    SectionHeader(title = "Recent Workouts")
+                }
+            }
+            items(uiState.recentWorkouts) { workout ->
+                StatCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(workout.type, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            val durMin = ((workout.endTimestamp - workout.startTimestamp) / 60_000L).coerceAtLeast(1)
+                            Text(
+                                "${durMin}m · ${workout.steps} steps · ${workout.calories} kcal",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (workout.avgHeartRate > 0) {
+                            Text("${workout.avgHeartRate} bpm", style = MaterialTheme.typography.labelMedium, color = CoralPrimary)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -242,6 +282,80 @@ private fun MetricsGrid(calories: Int, distanceKm: Float, activeMinutes: Int) {
                 color = GreenPrimary,
                 modifier = Modifier.weight(1f)
             )
+        }
+    }
+}
+
+@Composable
+private fun WorkoutControlCard(
+    isActive: Boolean,
+    realtime: com.openwear.ble.WorkoutRealtimeSync?,
+    onStart: (Int) -> Unit,
+    onStop: () -> Unit
+) {
+    StatCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        SectionHeader(title = "Watch Workouts")
+        Spacer(Modifier.height(12.dp))
+        if (isActive) {
+            Text(
+                "Active: ${realtime?.sportName ?: "Workout"}",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = TealPrimary
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "HR: ${realtime?.hr ?: 0} bpm · Steps: ${realtime?.steps ?: 0} · ${realtime?.calories ?: 0} kcal",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = onStop,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = CoralPrimary),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Stop Workout")
+            }
+        } else {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onStart(0x23) },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = TealPrimary),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp)
+                ) {
+                    Text("Walk", style = MaterialTheme.typography.labelMedium)
+                }
+                Button(
+                    onClick = { onStart(0x01) },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = BluePrimary),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp)
+                ) {
+                    Text("Run", style = MaterialTheme.typography.labelMedium)
+                }
+                Button(
+                    onClick = { onStart(0x02) },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = OrangePrimary),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp)
+                ) {
+                    Text("Cycle", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = { onStart(0x19) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp)
+                ) {
+                    Text("Free", style = MaterialTheme.typography.labelMedium)
+                }
+            }
         }
     }
 }

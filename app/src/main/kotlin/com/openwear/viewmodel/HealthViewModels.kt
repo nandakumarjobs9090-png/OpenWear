@@ -1,12 +1,18 @@
 package com.openwear.viewmodel
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.openwear.ble.BleManager
+import com.openwear.ble.WorkoutRealtimeSync
+import com.openwear.data.model.ExportFormat
 import com.openwear.data.model.HeartRateEntity
 import com.openwear.data.model.SpO2Entity
+import com.openwear.data.model.WorkoutEntity
 import com.openwear.data.repository.HealthRepository
 import com.openwear.data.repository.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -20,16 +26,42 @@ data class HealthUiState(
     val restingHR: Int = 0,
     val hrSamples: List<HeartRateEntity> = emptyList(),
     val spO2Samples: List<SpO2Entity> = emptyList(),
-    val avgSpO2: Float = 0f
+    val avgSpO2: Float = 0f,
+    val isMeasuringHr: Boolean = false,
+    val isMeasuringSpo2: Boolean = false,
+    val exportMessage: String? = null
 )
 
 @HiltViewModel
 class HealthViewModel @Inject constructor(
-    private val repository: HealthRepository
+    private val repository: HealthRepository,
+    private val bleManager: BleManager,
+    @ApplicationContext private val context: Context
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(HealthUiState())
     val uiState: StateFlow<HealthUiState> = _uiState.asStateFlow()
+
+    fun toggleHrMeasurement() {
+        val next = !_uiState.value.isMeasuringHr
+        _uiState.value = _uiState.value.copy(isMeasuringHr = next)
+        bleManager.setHrMeasurement(next)
+    }
+
+    fun toggleSpo2Measurement() {
+        val next = !_uiState.value.isMeasuringSpo2
+        _uiState.value = _uiState.value.copy(isMeasuringSpo2 = next)
+        bleManager.setSpo2Measurement(next)
+    }
+
+    fun exportHealthData(format: ExportFormat) {
+        viewModelScope.launch {
+            val file = repository.exportHealthData(context, format)
+            _uiState.value = _uiState.value.copy(
+                exportMessage = file?.let { "Saved to OpenWear/exports/${it.name}" } ?: "Export failed"
+            )
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -72,17 +104,51 @@ data class ActivityUiState(
     val todayDistanceKm: Float = 0f,
     val activeMinutes: Int = 0,
     val weeklyStepData: List<Int> = emptyList(),
-    val weekLabels: List<String> = emptyList()
+    val weekLabels: List<String> = emptyList(),
+    val isWorkoutActive: Boolean = false,
+    val workoutRealtime: WorkoutRealtimeSync? = null,
+    val recentWorkouts: List<WorkoutEntity> = emptyList()
 )
 
 @HiltViewModel
 class ActivityViewModel @Inject constructor(
     private val repository: HealthRepository,
-    private val settings: SettingsRepository
+    private val settings: SettingsRepository,
+    private val bleManager: BleManager
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ActivityUiState())
     val uiState: StateFlow<ActivityUiState> = _uiState.asStateFlow()
+    private var workoutStartTs: Long = 0L
+
+    fun startWorkout(sportType: Int) {
+        workoutStartTs = System.currentTimeMillis()
+        bleManager.startWorkout(sportType)
+    }
+
+    fun stopWorkout() {
+        val rt = bleManager.workoutRealtime.value
+        val sportType = rt?.sportType ?: 0x23
+        bleManager.stopWorkout(sportType)
+        if (workoutStartTs > 0L) {
+            val endTs = System.currentTimeMillis()
+            val startTs = workoutStartTs
+            workoutStartTs = 0L
+            viewModelScope.launch {
+                repository.saveWorkout(
+                    WorkoutEntity(
+                        type = rt?.sportName ?: "Workout",
+                        startTimestamp = startTs,
+                        endTimestamp = endTs,
+                        steps = rt?.steps ?: 0,
+                        calories = rt?.calories ?: 0,
+                        distanceMeters = rt?.distanceMeters ?: 0f,
+                        avgHeartRate = rt?.hr ?: 0
+                    )
+                )
+            }
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -142,6 +208,21 @@ class ActivityViewModel @Inject constructor(
         viewModelScope.launch {
             repository.liveDistanceMeters.collect { distance ->
                 distance?.let { _uiState.value = _uiState.value.copy(todayDistanceKm = it / 1000f) }
+            }
+        }
+        viewModelScope.launch {
+            bleManager.isWorkoutActive.collect { active ->
+                _uiState.value = _uiState.value.copy(isWorkoutActive = active)
+            }
+        }
+        viewModelScope.launch {
+            bleManager.workoutRealtime.collect { rt ->
+                _uiState.value = _uiState.value.copy(workoutRealtime = rt)
+            }
+        }
+        viewModelScope.launch {
+            repository.getRecentWorkouts().collect { list ->
+                _uiState.value = _uiState.value.copy(recentWorkouts = list)
             }
         }
     }

@@ -132,3 +132,16 @@ data class Spo2HistorySample(
     val timestamp: Long,
     val percent: Int
 )
+
+/**
+ * Live workout telemetry decoded from 14-byte 0xFD realtime packets.
+ */
+data class WorkoutRealtimeSync(
+    val sportType: Int,
+    val sportName: String,
+    val hr: Int,
+    val calories: Int,
+    val paceSecPerKm: Int,
+    val steps: Int,
+    val distanceMeters: Float
+)
