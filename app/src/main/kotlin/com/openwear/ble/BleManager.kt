@@ -93,6 +93,12 @@ class BleManager @Inject constructor(
     private val _isWorkoutActive = MutableStateFlow(false)
     val isWorkoutActive: StateFlow<Boolean> = _isWorkoutActive.asStateFlow()
 
+    private val _dialUploadProgress = MutableStateFlow<Float?>(null)
+    val dialUploadProgress: StateFlow<Float?> = _dialUploadProgress.asStateFlow()
+
+    private val _dialUploadStatus = MutableStateFlow<String?>(null)
+    val dialUploadStatus: StateFlow<String?> = _dialUploadStatus.asStateFlow()
+
     // Per-date hourly steps map so 0xB1/0xB2 hourly records aggregate into daily totals.
     private val hourlyStepsByDate = mutableMapOf<String, MutableMap<Int, Int>>()
     @Volatile private var pendingSleepDate: String? = null
@@ -105,6 +111,7 @@ class BleManager @Inject constructor(
             serviceUuid: String,
             charUuid: String,
             val data: ByteArray,
+            val onStarted: (() -> Unit)? = null,
             val streamEndCheck: ((ByteArray) -> Boolean)? = null
         ) : BleGattOp(serviceUuid, charUuid)
     }
@@ -213,10 +220,11 @@ class BleManager @Inject constructor(
             status: Int
         ) {
             val op = activeOp as? BleGattOp.Write
+            op?.onStarted?.invoke()
             if (op?.streamEndCheck != null && status == BluetoothGatt.GATT_SUCCESS) {
                 waitingForStreamEnd = true
                 mainHandler.removeCallbacks(streamTimeoutRunnable)
-                mainHandler.postDelayed(streamTimeoutRunnable, 4000L)
+                mainHandler.postDelayed(streamTimeoutRunnable, 5000L)
             } else {
                 activeOp = null
                 drainGattQueue(gatt)
@@ -865,10 +873,11 @@ class BleManager @Inject constructor(
         serviceUuid: String,
         charUuid: String,
         data: ByteArray,
+        onStarted: (() -> Unit)? = null,
         streamEndCheck: ((ByteArray) -> Boolean)? = null
     ) {
         synchronized(gattQueue) {
-            gattQueue.addLast(BleGattOp.Write(serviceUuid, charUuid, data, streamEndCheck))
+            gattQueue.addLast(BleGattOp.Write(serviceUuid, charUuid, data, onStarted, streamEndCheck))
         }
         bluetoothGatt?.let { drainGattQueue(it) }
     }
@@ -892,13 +901,22 @@ class BleManager @Inject constructor(
         val started = when (next) {
             is BleGattOp.Read -> gatt.readCharacteristic(characteristic)
             is BleGattOp.Write -> {
+                val writeType = if (next.charUuid.equals(DizoUuids.CHAR_TALKGO_DATA_WRITE, ignoreCase = true) &&
+                    (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+                ) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                }
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
                     gatt.writeCharacteristic(
                         characteristic,
                         next.data,
-                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        writeType
                     ) == BluetoothStatusCodes.SUCCESS
                 } else {
+                    @Suppress("DEPRECATION")
+                    characteristic.writeType = writeType
                     @Suppress("DEPRECATION")
                     characteristic.value = next.data
                     @Suppress("DEPRECATION")
@@ -1185,6 +1203,75 @@ class BleManager @Inject constructor(
         0x19 -> "Free Training"
         0x23 -> "Outdoor Walk"
         else -> "Workout #$type"
+    }
+
+    /**
+     * Upload a compiled 360x360 watch face `.bin` to the watch (0x26 prepare/finish on 33F1, 0x27 sections on 34F1).
+     */
+    fun uploadWatchFace(data: ByteArray) {
+        val gatt = bluetoothGatt ?: run {
+            _dialUploadStatus.value = "Watch not connected"
+            return
+        }
+        if (gatt.getService(UUID.fromString(DizoUuids.SERVICE_TALKGO_REALTIME)) == null) {
+            _dialUploadStatus.value = "Talk Go dial service not found"
+            return
+        }
+
+        val chunkSize = 241
+        val flashBlock = 4096
+        val totalSections = (data.size + chunkSize - 1) / chunkSize
+        _dialUploadProgress.value = 0f
+        _dialUploadStatus.value = "Preparing watch (${data.size / 1024} KB)..."
+        diagnostic("DIAL UPLOAD START: ${data.size} bytes in $totalSections sections")
+
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0x26, 0x02),
+            streamEndCheck = { p -> p.size >= 2 && (p[0].toInt() and 0xFF) == 0x26 && (p[1].toInt() and 0xFF) == 0x02 }
+        )
+
+        var block = 0
+        for (sec in 0 until totalSections) {
+            val off = sec * chunkSize
+            val len = (data.size - off).coerceAtMost(chunkSize)
+            val pkt = ByteArray(3 + len)
+            pkt[0] = 0x27
+            pkt[1] = ((sec shr 8) and 0xFF).toByte()
+            pkt[2] = (sec and 0xFF).toByte()
+            System.arraycopy(data, off, pkt, 3, len)
+
+            val newBlock = ((sec + 1) * chunkSize) / flashBlock
+            val waitBlockAck = newBlock > block && sec < totalSections - 1
+            if (waitBlockAck) block = newBlock
+
+            val progress = (sec + 1).toFloat() / totalSections
+            enqueueWrite(
+                DizoUuids.SERVICE_TALKGO_DATA,
+                DizoUuids.CHAR_TALKGO_DATA_WRITE,
+                pkt,
+                onStarted = {
+                    _dialUploadProgress.value = progress
+                    _dialUploadStatus.value = "Uploading ${(progress * 100).toInt()}%"
+                },
+                streamEndCheck = if (waitBlockAck) {
+                    { p -> p.size >= 3 && (p[0].toInt() and 0xFF) == 0x26 && (p[1].toInt() and 0xFF) == 0x03 && (p[2].toInt() and 0xFF) == 0x04 }
+                } else null
+            )
+        }
+
+        enqueueWrite(
+            DizoUuids.SERVICE_TALKGO_REALTIME,
+            DizoUuids.CHAR_TALKGO_CMD_WRITE,
+            byteArrayOf(0x26, 0x03, 0x00),
+            onStarted = {
+                _dialUploadProgress.value = 1f
+                _dialUploadStatus.value = "Watch face applied!"
+                diagnostic("DIAL UPLOAD COMPLETE")
+            },
+            streamEndCheck = { p -> p.size >= 3 && (p[0].toInt() and 0xFF) == 0x26 && (p[1].toInt() and 0xFF) == 0x03 && (p[2].toInt() and 0xFF) == 0x00 }
+        )
     }
 
     /**

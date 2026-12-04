@@ -14,12 +14,12 @@ android {
         applicationId = "com.nandakumar.openwear"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
         val gitSha = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
         val buildNum = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+        versionCode = buildNum.coerceAtLeast(1)
+        versionName = "1.0.$versionCode"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
         buildConfigField("String", "GIT_SHA", "\"$gitSha\"")
         buildConfigField("int", "BUILD_NUMBER", "$buildNum")
     }

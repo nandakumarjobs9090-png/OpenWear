@@ -139,7 +139,8 @@ fun OpenWearMainApp() {
             }
             composable(Screen.Device.route) {
                 DeviceScreen(
-                    onNavigateToDebug = { navController.navigate(Screen.Debug.route) }
+                    onNavigateToDebug = { navController.navigate(Screen.Debug.route) },
+                    onNavigateToWatchFaces = { navController.navigate(Screen.WatchFaces.route) }
                 )
             }
             composable(Screen.Settings.route) {
@@ -147,6 +148,11 @@ fun OpenWearMainApp() {
             }
             composable(Screen.Debug.route) {
                 DebugScreen()
+            }
+            composable(Screen.WatchFaces.route) {
+                com.openwear.ui.device.WatchFaceScreen(
+                    onBack = { navController.popBackStack() }
+                )
             }
         }
     }

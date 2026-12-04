@@ -13,6 +13,7 @@ sealed class Screen(val route: String) {
     object Device : Screen("device")
     object Settings : Screen("settings")
     object Debug : Screen("debug")
+    object WatchFaces : Screen("watch_faces")
 }
 
 data class BottomNavItem(

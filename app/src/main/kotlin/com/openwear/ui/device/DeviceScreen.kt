@@ -37,7 +37,8 @@ import com.openwear.viewmodel.DeviceViewModel
 @Composable
 fun DeviceScreen(
     viewModel: DeviceViewModel = hiltViewModel(),
-    onNavigateToDebug: () -> Unit
+    onNavigateToDebug: () -> Unit,
+    onNavigateToWatchFaces: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
 
@@ -155,6 +156,9 @@ fun DeviceScreen(
         }
 
         // Developer debug tools card
+        item {
+            WatchFacesCard(onOpenWatchFaces = onNavigateToWatchFaces)
+        }
         item {
             DeveloperToolsCard(onOpenDebug = onNavigateToDebug)
         }
@@ -497,6 +501,49 @@ private fun WatchQuickActionsCard(
                 }
             ) {
                 Text(if (notifEnabled) "Manage" else "Enable")
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchFacesCard(onOpenWatchFaces: () -> Unit) {
+    StatCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Watch,
+                    contentDescription = null,
+                    tint = PurplePrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column {
+                    Text(
+                        text = "Watch Face Studio",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Photo, GIF & animated 360×360 dials",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Button(
+                onClick = onOpenWatchFaces,
+                colors = ButtonDefaults.buttonColors(containerColor = PurplePrimary),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text("Open", style = MaterialTheme.typography.labelSmall)
             }
         }
     }
