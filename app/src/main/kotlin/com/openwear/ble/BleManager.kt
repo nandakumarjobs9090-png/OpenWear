@@ -470,6 +470,30 @@ class BleManager @Inject constructor(
             0x26 -> {
                 val hex = data.joinToString(" ") { "%02X".format(it) }
                 diagnostic("DIAL CONFIG (0x26): $hex")
+                if (data.size >= 3 && (data[1].toInt() and 0xFF) == 0x03) {
+                    val code = data[2].toInt() and 0xFF
+                    when (code) {
+                        0x00 -> {
+                            _dialUploadProgress.value = 1f
+                            _dialUploadStatus.value = "Watch face applied!"
+                            diagnostic("DIAL UPLOAD COMPLETE")
+                        }
+                        0x04 -> Unit // 4 KiB flash block ack
+                        else -> {
+                            synchronized(gattQueue) {
+                                gattQueue.removeAll { op ->
+                                    op is BleGattOp.Write && op.data.isNotEmpty() && (
+                                        (op.data[0].toInt() and 0xFF) == 0x27 ||
+                                        (op.data.size >= 2 && (op.data[0].toInt() and 0xFF) == 0x26 && (op.data[1].toInt() and 0xFF) == 0x03)
+                                    )
+                                }
+                            }
+                            _dialUploadProgress.value = 0f
+                            _dialUploadStatus.value = "Upload rejected by watch (code 0x${"%02X".format(code)})"
+                            diagnostic("DIAL UPLOAD FAILED: code 0x${"%02X".format(code)}")
+                        }
+                    }
+                }
             }
             0xF9 -> {
                 val hex = data.joinToString(" ") { "%02X".format(it) }
@@ -1256,7 +1280,7 @@ class BleManager @Inject constructor(
                     _dialUploadStatus.value = "Uploading ${(progress * 100).toInt()}%"
                 },
                 streamEndCheck = if (waitBlockAck) {
-                    { p -> p.size >= 3 && (p[0].toInt() and 0xFF) == 0x26 && (p[1].toInt() and 0xFF) == 0x03 && (p[2].toInt() and 0xFF) == 0x04 }
+                    { p -> p.size >= 3 && (p[0].toInt() and 0xFF) == 0x26 && (p[1].toInt() and 0xFF) == 0x03 }
                 } else null
             )
         }
@@ -1267,10 +1291,9 @@ class BleManager @Inject constructor(
             byteArrayOf(0x26, 0x03, 0x00),
             onStarted = {
                 _dialUploadProgress.value = 1f
-                _dialUploadStatus.value = "Watch face applied!"
-                diagnostic("DIAL UPLOAD COMPLETE")
+                _dialUploadStatus.value = "Finalizing on watch..."
             },
-            streamEndCheck = { p -> p.size >= 3 && (p[0].toInt() and 0xFF) == 0x26 && (p[1].toInt() and 0xFF) == 0x03 && (p[2].toInt() and 0xFF) == 0x00 }
+            streamEndCheck = { p -> p.size >= 3 && (p[0].toInt() and 0xFF) == 0x26 && (p[1].toInt() and 0xFF) == 0x03 && (p[2].toInt() and 0xFF) != 0x04 }
         )
     }
 
