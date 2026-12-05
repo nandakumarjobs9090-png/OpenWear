@@ -32,7 +32,7 @@ enum class WatchFaceStyle(val label: String, val isAnimated: Boolean) {
 object WatchFaceBuilder {
 
     const val SCREEN = 360
-    const val SCREEN_TYPE = 2
+    const val SCREEN_TYPE = 0
 
     const val TYPE_HAND_HOUR = 1
     const val TYPE_HAND_MIN = 2
@@ -330,30 +330,43 @@ object WatchFaceBuilder {
     }
 
     private fun buildAnalogHands(accentColor: Int): List<Element> {
-        val hHand = renderHand(14, 105, accentColor, isSecond = false)
-        val mHand = renderHand(10, 145, Color.WHITE, isSecond = false)
-        val sHand = renderHand(4, 160, Color.parseColor("#FF5252"), isSecond = true)
+        val hHand = renderHand(20, 118, accentColor, isSecond = false)
+        val mHand = renderHand(14, 154, Color.WHITE, isSecond = false)
+        val sHand = renderHand(6, 168, Color.parseColor("#FF5252"), isSecond = true)
         val cx = SCREEN / 2
         return listOf(
-            Element(TYPE_HAND_HOUR, 14, 105, cx - 7, cx - 105, hHand),
-            Element(TYPE_HAND_MIN, 10, 145, cx - 5, cx - 145, mHand),
-            Element(TYPE_HAND_SEC, 4, 160, cx - 2, cx - 160, sHand)
+            Element(TYPE_HAND_HOUR, 20, 118, cx, cx, hHand),
+            Element(TYPE_HAND_MIN, 14, 154, cx, cx, mHand),
+            Element(TYPE_HAND_SEC, 6, 168, cx, cx, sHand)
         )
     }
 
     private fun renderHand(w: Int, h: Int, color: Int, isSecond: Boolean): ByteArray {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = color
+        canvas.drawColor(Color.BLACK) // black (0x0000) = transparent on the watch
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = if (color == Color.BLACK) Color.rgb(20, 20, 20) else color
             style = Paint.Style.FILL
         }
-        canvas.drawRoundRect(RectF(0f, 0f, w.toFloat(), h.toFloat()), w / 2f, w / 2f, paint)
+        val cx = w / 2f
+        val pivotY = h - 18f
+        val tip = maxOf(2f, w * 0.42f)
+        val path = android.graphics.Path().apply {
+            moveTo(1f, pivotY)
+            lineTo(w - 1f, pivotY)
+            lineTo(cx + tip / 2f, 2f)
+            lineTo(cx - tip / 2f, 2f)
+            close()
+        }
+        canvas.drawPath(path, fill)
         if (!isSecond) {
-            paint.color = Color.argb(60, 0, 0, 0)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 1f
-            canvas.drawRoundRect(RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), w / 2f, w / 2f, paint)
+            val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = Color.rgb(35, 35, 35)
+                style = Paint.Style.STROKE
+                strokeWidth = 2f
+            }
+            canvas.drawPath(path, edge)
         }
         val px = IntArray(w * h)
         bmp.getPixels(px, 0, w, 0, 0, w, h)
